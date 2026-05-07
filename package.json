@@ -1,0 +1,23 @@
+{
+  "name": "whatsapp-ai-agent",
+  "private": true,
+  "packageManager": "pnpm@9.15.0",
+  "scripts": {
+    "dev": "turbo dev",
+    "dev:server": "turbo dev --filter=server",
+    "dev:dashboard": "turbo dev --filter=dashboard",
+    "build": "turbo build",
+    "lint": "turbo lint",
+    "db:generate": "pnpm --filter @repo/database generate",
+    "db:push": "pnpm --filter @repo/database push",
+    "db:seed": "pnpm --filter @repo/database seed",
+    "db:seed:knowledge": "pnpm --filter @repo/database seed:knowledge",
+    "db:seed:spanda": "pnpm --filter @repo/database seed:spanda",
+    "db:studio": "pnpm --filter @repo/database studio",
+    "clean": "turbo clean && rm -rf node_modules"
+  },
+  "devDependencies": {
+    "turbo": "^2.5.0",
+    "typescript": "^5.8.0"
+  }
+}

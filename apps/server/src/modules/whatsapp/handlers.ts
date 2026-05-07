@@ -1,0 +1,195 @@
+import type { proto } from '@whiskeysockets/baileys';
+import { prisma, SenderType, ChatStatus } from '@repo/database';
+import { createCorrelationLogger } from '../../infra/logger.js';
+import { validateMessage, type ValidatedMessage } from './message-validator.js';
+import { MessageDeduplicator } from './deduplicator.js';
+import { MessageBatcher } from './message-batcher.js';
+import { WhatsAppClient } from './client.js';
+import type { SSEManager } from '../api/sse/event-emitter.js';
+
+const ATTACHMENT_PLACEHOLDER: Record<string, string> = {
+  IMAGE: '[Customer sent an image]',
+  VIDEO: '[Customer sent a video]',
+  AUDIO: '[Customer sent a voice note]',
+  DOCUMENT: '[Customer sent a document]',
+  LOCATION: '[Customer shared a location]',
+  CONTACT: '[Customer shared a contact]',
+};
+
+interface HandlerDependencies {
+  getWhatsAppClient: () => WhatsAppClient;
+  deduplicator: MessageDeduplicator;
+  batcher: MessageBatcher;
+  sseManager: SSEManager;
+  processPipeline: (chatId: string, text: string, correlationId: string) => Promise<void>;
+}
+
+/**
+ * Handles incoming WhatsApp messages.
+ * Validates, deduplicates, batches, and routes to the AI pipeline.
+ */
+export function createMessageHandler(deps: HandlerDependencies) {
+  return async function handleMessage(rawMsg: unknown): Promise<void> {
+    const msg = rawMsg as proto.IWebMessageInfo;
+    const { logger: log, correlationId } = createCorrelationLogger('whatsapp:handler');
+
+    // 1. Validate message type
+    const validated = validateMessage(msg);
+    if (!validated) return;
+
+    // 2. Check if warming up
+    if (deps.getWhatsAppClient().isWarmingUp()) {
+      log.debug({ phoneNumber: validated.phoneNumber }, 'Skipping — warmup period');
+      return;
+    }
+
+    // 3. Deduplicate
+    const isNew = await deps.deduplicator.isNew(validated.messageId);
+    if (!isNew) return;
+
+    log.info({
+      phoneNumber: validated.phoneNumber,
+      fromMe: validated.fromMe,
+      messageType: validated.messageType,
+      hasAttachment: validated.hasAttachment,
+    }, 'Processing message');
+
+    // 4. Handle outgoing human messages (auto-detect human takeover)
+    if (validated.fromMe) {
+      await handleOutgoingHumanMessage(validated, deps, correlationId, log);
+      return;
+    }
+
+    // 5. Upsert chat and store incoming message
+    const chat = await upsertChat(validated);
+    await storeMessage(chat.id, validated, SenderType.USER);
+
+    // 6. Emit SSE event for dashboard
+    deps.sseManager.broadcast('message:new', {
+      chatId: chat.id,
+      phoneNumber: validated.phoneNumber,
+      senderType: 'USER',
+      content: validated.text || ATTACHMENT_PLACEHOLDER[validated.messageType] || '[Message]',
+      messageType: validated.messageType,
+      hasAttachment: validated.hasAttachment,
+    });
+
+    // 7. Prepare text for AI (append attachment placeholder if needed)
+    let textForAI = validated.text;
+    if (validated.hasAttachment && !textForAI) {
+      textForAI = ATTACHMENT_PLACEHOLDER[validated.messageType] || '[Attachment received]';
+    } else if (validated.hasAttachment && textForAI) {
+      textForAI = `${ATTACHMENT_PLACEHOLDER[validated.messageType]}\n${textForAI}`;
+    }
+
+    if (!textForAI) {
+      log.debug('No text content to process');
+      return;
+    }
+
+    // 8. Batch messages (wait for rapid-message window)
+    const combinedText = await deps.batcher.addMessage(chat.id, textForAI);
+
+    // 9. Route to AI pipeline
+    await deps.processPipeline(chat.id, combinedText, correlationId);
+  };
+}
+
+/**
+ * Handle outgoing human messages — auto-pause AI when human intervenes.
+ */
+async function handleOutgoingHumanMessage(
+  msg: ValidatedMessage,
+  deps: HandlerDependencies,
+  correlationId: string,
+  log: ReturnType<typeof createCorrelationLogger>['logger'],
+): Promise<void> {
+  const chat = await prisma.chat.findUnique({
+    where: { phoneNumber: msg.phoneNumber },
+  });
+
+  if (!chat) return;
+
+  // Only auto-pause if AI is currently active
+  if (chat.status === ChatStatus.AI_ACTIVE) {
+    log.info({ chatId: chat.id }, 'Human outgoing message detected — pausing AI');
+
+    await prisma.chat.update({
+      where: { id: chat.id },
+      data: {
+        status: ChatStatus.HUMAN_ACTIVE,
+        aiDisabledReason: 'handoff',
+      },
+    });
+
+    // Store system message
+    await prisma.message.create({
+      data: {
+        chatId: chat.id,
+        senderType: SenderType.SYSTEM,
+        content: 'AI paused — human intervention detected',
+      },
+    });
+
+    // Log audit
+    await prisma.auditLog.create({
+      data: {
+        chatId: chat.id,
+        action: 'TAKEOVER_ACTIVATED',
+        details: { trigger: 'auto_detect', correlationId },
+        performedBy: 'system',
+      },
+    });
+
+    // Cancel any pending batch for this chat
+    deps.batcher.cancelBatch(chat.id);
+
+    // Notify dashboard
+    deps.sseManager.broadcast('takeover:triggered', {
+      chatId: chat.id,
+      reason: 'Human outgoing message detected',
+    });
+  }
+
+  // Store the outgoing human message
+  await storeMessage(chat.id, msg, SenderType.HUMAN);
+}
+
+async function upsertChat(msg: ValidatedMessage) {
+  return prisma.chat.upsert({
+    where: { phoneNumber: msg.phoneNumber },
+    update: {
+      remoteJid: msg.remoteJid,
+      lastMessage: msg.text || `[${msg.messageType}]`,
+      lastMessageAt: new Date(),
+      lastActivityAt: new Date(),
+      unreadCount: { increment: 1 },
+    },
+    create: {
+      phoneNumber: msg.phoneNumber,
+      remoteJid: msg.remoteJid,
+      lastMessage: msg.text || `[${msg.messageType}]`,
+      lastMessageAt: new Date(),
+      lastActivityAt: new Date(),
+      unreadCount: 1,
+    },
+  });
+}
+
+async function storeMessage(
+  chatId: string,
+  msg: ValidatedMessage,
+  senderType: SenderType,
+) {
+  return prisma.message.create({
+    data: {
+      chatId,
+      senderType,
+      content: msg.text || `[${msg.messageType}]`,
+      messageType: msg.messageType as any,
+      whatsappMessageId: msg.messageId || undefined,
+      hasAttachment: msg.hasAttachment,
+      attachmentType: msg.attachmentType,
+    },
+  });
+}

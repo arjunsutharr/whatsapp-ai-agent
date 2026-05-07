@@ -1,0 +1,287 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================
+// Enums
+// ============================================
+
+enum ChatStatus {
+  AI_ACTIVE
+  HUMAN_ACTIVE
+  PAUSED
+  RESOLVED
+}
+
+enum SenderType {
+  USER
+  AI
+  HUMAN
+  SYSTEM
+}
+
+enum MessageType {
+  TEXT
+  IMAGE
+  AUDIO
+  VIDEO
+  DOCUMENT
+  STICKER
+  LOCATION
+  CONTACT
+}
+
+// ============================================
+// Core Models
+// ============================================
+
+model Chat {
+  id                  String     @id @default(cuid())
+  phoneNumber         String     @unique
+  remoteJid           String?    // Full WhatsApp JID (e.g. 919876543210@s.whatsapp.net or 68234246115380@lid)
+  customerName        String?
+  status              ChatStatus @default(AI_ACTIVE)
+  aiPausedUntil       DateTime?
+  aiDisabledReason    String?    // quiet_hours | budget | circuit_breaker | manual | handoff | cooldown | abuse | emergency
+  humanCooldownUntil  DateTime?
+  lastMessage         String?
+  lastMessageAt       DateTime?
+  lastActivityAt      DateTime?
+  unreadCount         Int        @default(0)
+  tags                String[]   @default([])
+  notes               String?
+  conversationSummary String?
+  language            String?    // Detected language code (en, hi, etc.)
+  shadowMode          Boolean    @default(false)
+  createdAt           DateTime   @default(now())
+  updatedAt           DateTime   @updatedAt
+
+  messages  Message[]
+  aiLogs    AiLog[]
+  auditLogs AuditLog[]
+
+  @@index([phoneNumber])
+  @@index([lastMessageAt(sort: Desc)])
+  @@index([status])
+  @@index([lastActivityAt])
+}
+
+model Message {
+  id                String      @id @default(cuid())
+  chatId            String
+  senderType        SenderType
+  content           String
+  messageType       MessageType @default(TEXT)
+  whatsappMessageId String?     @unique
+  tokensUsed        Int?
+  hasAttachment     Boolean     @default(false)
+  attachmentType    String?     // MIME type
+  attachmentUrl     String?     // Storage path/URL
+  isDraft           Boolean     @default(false)
+  approvedAt        DateTime?
+  intentClass       String?     // greeting, faq, booking, pricing, refund, complaint, escalation, spam, general, human_support
+  confidence        Float?
+  createdAt         DateTime    @default(now())
+
+  chat Chat @relation(fields: [chatId], references: [id], onDelete: Cascade)
+
+  @@index([chatId, createdAt(sort: Desc)])
+  @@index([whatsappMessageId])
+  @@index([createdAt])
+}
+
+// ============================================
+// Settings & Configuration
+// ============================================
+
+model Settings {
+  id                       String   @id @default("default")
+  aiGloballyEnabled        Boolean  @default(true)
+  emergencyPauseAll        Boolean  @default(false)
+  systemPrompt             String   @default("You are a polite, concise, and helpful business assistant. Be emotionally intelligent and empathetic. Keep responses short (2-3 sentences). Never make promises you can't keep. If unsure, escalate to a human. Avoid robotic language.")
+  maxContextMessages       Int      @default(20)
+  autoHandoffEnabled       Boolean  @default(true)
+
+  // Typing & Delay
+  typingDelayMin           Int      @default(1500)
+  typingDelayMax           Int      @default(5000)
+  typingDelayVariance      Int      @default(500)
+  cooldownMs               Int      @default(3000)
+
+  // AI Model
+  aiModel                  String   @default("gemini-2.5-flash")
+  aiFallbackModel          String   @default("gemini-2.5-flash") // Retry same model, not auto-Pro
+  aiTimeoutMs              Int      @default(30000)
+  aiConfidenceThreshold    Float    @default(0.7)
+  aiResponseMaxLength      Int      @default(500)
+
+  // Batching
+  batchWindowMs            Int      @default(4000)
+
+  // Warmup
+  warmupDelayMs            Int      @default(10000)
+
+  // Stale Conversations
+  staleResetHours          Int      @default(24)
+
+  // Quiet Hours
+  quietHoursEnabled        Boolean  @default(false)
+  quietHoursStart          String?  @default("22:00")
+  quietHoursEnd            String?  @default("08:00")
+  quietHoursTimezone       String   @default("Asia/Kolkata")
+
+  // Business Hours
+  businessHoursEnabled     Boolean  @default(false)
+  businessHoursStart       String?  @default("09:00")
+  businessHoursEnd         String?  @default("18:00")
+
+  // Retention
+  messageRetentionDays     Int      @default(90)
+
+  // Security
+  adminSessionTtlHours     Int      @default(24)
+  adminIpWhitelist         String[] @default([])
+
+  // Human Takeover
+  humanCooldownMs          Int      @default(300000)
+  shadowModeEnabled        Boolean  @default(false)
+
+  // Rate Limiting
+  maxQueuedPerChat         Int      @default(5)
+  customerRateLimitPerMin  Int      @default(15)
+
+  // Circuit Breaker
+  circuitBreakerThreshold  Int      @default(5)
+  circuitBreakerResetMs    Int      @default(60000)
+
+  // Caching
+  responseCache            Boolean  @default(true)
+  responseCacheTtlMs       Int      @default(3600000)
+
+  // Budget
+  dailyTokenBudget         Int      @default(0)  // 0 = unlimited
+  dailyCostBudgetCents     Int      @default(0)
+
+  // Pipeline
+  pipelineTimeoutMs        Int      @default(45000)
+
+  // Attachments
+  maxAttachmentSizeMb      Int      @default(16)
+  allowedAttachmentTypes   String[] @default(["image/jpeg", "image/png", "image/webp", "application/pdf", "audio/ogg", "audio/mpeg", "video/mp4"])
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model BusinessProfile {
+  id                 String   @id @default("default")
+  businessName       String   @default("My Business")
+  tone               String   @default("professional, friendly")
+  supportContact     String?
+  escalationMessage  String   @default("Let me connect you with our team member who can help you better.")
+  supportedLanguages String[] @default(["en", "hi"])
+  policies           Json?    // Structured business policies
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+}
+
+// ============================================
+// Knowledge Base
+// ============================================
+
+model KnowledgeEntry {
+  id           String   @id @default(cuid())
+  category     String   // faq, pricing, policy, service, hours, contact
+  question     String
+  answer       String
+  keywords     String[] @default([])
+  language     String   @default("en")
+  enabled      Boolean  @default(true)
+  priority     Int      @default(0)
+  version      Int      @default(1)
+  previousData Json?    // Snapshot of previous version on update
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@index([category])
+  @@index([enabled])
+}
+
+// ============================================
+// Templates & Flags
+// ============================================
+
+model FallbackTemplate {
+  id       String  @id @default(cuid())
+  scenario String  @unique // outage, low_confidence, budget_exceeded, maintenance, rate_limited, quiet_hours, degraded, business_hours_closed
+  message  String
+  language String  @default("en")
+  enabled  Boolean @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model FeatureFlag {
+  id        String  @id @default(cuid())
+  key       String  @unique // shadow_mode, rag_enabled, caching, confidence_gating, attachment_support, language_detection, abuse_detection
+  enabled   Boolean @default(false)
+  metadata  Json?
+  updatedAt DateTime @updatedAt
+}
+
+// ============================================
+// Logging & Metrics
+// ============================================
+
+model AiLog {
+  id               String   @id @default(cuid())
+  chatId           String
+  responseTime     Int      // ms
+  promptTokens     Int
+  completionTokens Int
+  model            String
+  provider         String   @default("gemini")
+  confidence       Float?
+  intentClass      String?
+  success          Boolean  @default(true)
+  errorMessage     String?
+  wasFallback      Boolean  @default(false)
+  pipelineTimings  Json?    // Per-step timing breakdown
+  createdAt        DateTime @default(now())
+
+  chat Chat @relation(fields: [chatId], references: [id], onDelete: Cascade)
+
+  @@index([chatId])
+  @@index([createdAt(sort: Desc)])
+  @@index([success])
+}
+
+model AuditLog {
+  id          String   @id @default(cuid())
+  chatId      String?
+  action      String   // AI_TOGGLED, TAKEOVER_ACTIVATED, TAKEOVER_RESUMED, SETTINGS_UPDATED, KNOWLEDGE_UPDATED, EMERGENCY_PAUSE, etc.
+  details     Json?
+  performedBy String   @default("admin")
+  createdAt   DateTime @default(now())
+
+  chat Chat? @relation(fields: [chatId], references: [id], onDelete: SetNull)
+
+  @@index([createdAt(sort: Desc)])
+  @@index([action])
+}
+
+model TokenUsage {
+  id           String   @id @default(cuid())
+  date         DateTime @db.Date
+  totalTokens  Int      @default(0)
+  totalCost    Float    @default(0)  // In cents
+  requestCount Int      @default(0)
+  createdAt    DateTime @default(now())
+
+  @@unique([date])
+}

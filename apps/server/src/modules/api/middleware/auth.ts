@@ -4,7 +4,20 @@ import { createModuleLogger } from '../../../infra/logger.js';
 
 const log = createModuleLogger('auth');
 
-const JWT_SECRET = process.env.JWT_SECRET || 'dev-secret-change-me';
+function getJwtSecret(): string {
+  const secret = process.env.JWT_SECRET;
+  if (!secret || secret === 'dev-secret-change-me') {
+    if (process.env.NODE_ENV === 'production') {
+      log.fatal('JWT_SECRET not set or using default in production — refusing to start');
+      process.exit(1);
+    }
+    log.warn('Using insecure default JWT_SECRET — set JWT_SECRET env var for production');
+    return 'dev-secret-change-me';
+  }
+  return secret;
+}
+
+const JWT_SECRET = getJwtSecret();
 
 /**
  * JWT authentication middleware.

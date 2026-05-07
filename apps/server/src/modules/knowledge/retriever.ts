@@ -29,18 +29,22 @@ export class KnowledgeRetriever {
   /**
    * Retrieve relevant knowledge entries for a user query.
    * Returns empty if no relevant knowledge found.
+   * NOTE: Language filter removed — knowledge is always in English,
+   * the AI handles responding in the user's language.
    */
-  async retrieve(query: string, language?: string, maxResults: number = 3): Promise<RetrievedKnowledge> {
+  async retrieve(query: string, _language?: string, maxResults: number = 3): Promise<RetrievedKnowledge> {
     const words = this.extractKeywords(query);
 
     if (words.length === 0) {
       return { entries: [], context: '' };
     }
 
-    // Search with multiple strategies
+    const stemmedWords = this.expandWithStems(words);
+
+    // Search with multiple strategies — no language filter
     const [keywordMatches, textMatches] = await Promise.all([
-      this.searchByKeywords(words, language),
-      this.searchByText(query, words, language),
+      this.searchByKeywords(stemmedWords),
+      this.searchByText(query, stemmedWords),
     ]);
 
     // Merge and deduplicate by ID, preserving priority order
@@ -68,7 +72,7 @@ export class KnowledgeRetriever {
       .map((e) => `Q: ${e.question}\nA: ${e.answer}`)
       .join('\n\n');
 
-    log.debug({ query, resultCount: results.length, words }, 'Knowledge retrieved');
+    log.debug({ query, resultCount: results.length, words: stemmedWords }, 'Knowledge retrieved');
 
     return {
       entries: results.map((e) => ({
@@ -83,45 +87,61 @@ export class KnowledgeRetriever {
   }
 
   /**
-   * Search by keyword array overlap.
+   * Search by keyword array overlap — no language filter.
    */
-  private async searchByKeywords(words: string[], language?: string) {
-    const where: any = {
-      enabled: true,
-      keywords: { hasSome: words },
-    };
-    if (language) where.language = language;
-
+  private async searchByKeywords(words: string[]) {
     return prisma.knowledgeEntry.findMany({
-      where,
+      where: {
+        enabled: true,
+        keywords: { hasSome: words },
+      },
       orderBy: { priority: 'desc' },
       take: 5,
     });
   }
 
   /**
-   * Search by text content matching.
+   * Search by text content matching — no language filter.
    */
-  private async searchByText(query: string, words: string[], language?: string) {
+  private async searchByText(query: string, words: string[]) {
     const orConditions = [
       { question: { contains: query, mode: 'insensitive' as const } },
       { answer: { contains: query, mode: 'insensitive' as const } },
       ...words.map((word) => ({
         question: { contains: word, mode: 'insensitive' as const },
       })),
+      ...words.map((word) => ({
+        answer: { contains: word, mode: 'insensitive' as const },
+      })),
     ];
 
-    const where: any = {
-      enabled: true,
-      OR: orConditions,
-    };
-    if (language) where.language = language;
-
     return prisma.knowledgeEntry.findMany({
-      where,
+      where: {
+        enabled: true,
+        OR: orConditions,
+      },
       orderBy: { priority: 'desc' },
       take: 5,
     });
+  }
+
+  /**
+   * Expand words with basic English stems for better recall.
+   * e.g. "teachers" → ["teachers", "teacher"], "teaching" → ["teaching", "teach"]
+   */
+  private expandWithStems(words: string[]): string[] {
+    const expanded = new Set<string>();
+    for (const word of words) {
+      expanded.add(word);
+      // Basic suffix stripping
+      if (word.endsWith('ers')) expanded.add(word.slice(0, -1)); // teachers → teacher
+      if (word.endsWith('es')) expanded.add(word.slice(0, -2)); // classes → class
+      if (word.endsWith('s') && !word.endsWith('ss')) expanded.add(word.slice(0, -1)); // timings → timing
+      if (word.endsWith('ing')) expanded.add(word.slice(0, -3)); // teaching → teach
+      if (word.endsWith('tion')) expanded.add(word.slice(0, -4)); // meditation → meditat
+      if (word.endsWith('ness')) expanded.add(word.slice(0, -4)); // wellness → well
+    }
+    return Array.from(expanded).filter((w) => w.length > 2);
   }
 
   /**
@@ -138,11 +158,13 @@ export class KnowledgeRetriever {
       'this', 'that', 'these', 'those', 'what', 'which', 'who', 'whom',
       'and', 'but', 'or', 'nor', 'not', 'so', 'yet', 'for', 'at', 'by',
       'in', 'on', 'to', 'of', 'from', 'with', 'about', 'up', 'out',
-      'how', 'when', 'where', 'why',
+      'how', 'when', 'where', 'why', 'all',
       'kya', 'hai', 'hain', 'ka', 'ke', 'ki', 'ko', 'se', 'mein', 'par',
       'aur', 'ya', 'kaise', 'kab', 'kahan', 'kaun', 'kaunsa',
       'please', 'thanks', 'thank', 'hello', 'hi', 'hey', 'ok', 'okay',
+      'wanted', 'know', 'tell', 'told', 'said', 'also', 'just', 'like',
       'mujhe', 'aapka', 'aapke', 'aapki', 'hum', 'tum', 'woh', 'yeh',
+      'batao', 'bataye', 'bataiye', 'bolo', 'boliye',
     ]);
 
     return query

@@ -2,7 +2,7 @@ import { Router, type Request, type Response } from 'express';
 import { prisma } from '@repo/database';
 import { createKnowledgeSchema, updateKnowledgeSchema } from '@repo/shared';
 import { authMiddleware } from '../middleware/auth.js';
-import { validate } from '../middleware/validate.js';
+import { validate, asyncHandler } from '../middleware/validate.js';
 
 const router = Router();
 router.use(authMiddleware);
@@ -13,7 +13,7 @@ function paramId(req: Request): string {
 }
 
 // List all knowledge entries
-router.get('/', async (req: Request, res: Response) => {
+router.get('/', asyncHandler(async (req: Request, res: Response) => {
   const category = req.query.category as string | undefined;
   const enabled = req.query.enabled;
 
@@ -27,10 +27,10 @@ router.get('/', async (req: Request, res: Response) => {
   });
 
   res.json({ success: true, data: entries, total: entries.length });
-});
+}));
 
 // Get categories summary
-router.get('/categories', async (_req: Request, res: Response) => {
+router.get('/categories', asyncHandler(async (_req: Request, res: Response) => {
   const categories = await prisma.knowledgeEntry.groupBy({
     by: ['category'],
     _count: true,
@@ -40,10 +40,10 @@ router.get('/categories', async (_req: Request, res: Response) => {
     success: true,
     data: categories.map((c) => ({ category: c.category, count: c._count })),
   });
-});
+}));
 
 // Search knowledge (used by RAG pipeline)
-router.get('/search', async (req: Request, res: Response) => {
+router.get('/search', asyncHandler(async (req: Request, res: Response) => {
   const q = req.query.q as string;
   if (!q) {
     res.status(400).json({ success: false, error: 'Query parameter "q" is required' });
@@ -64,10 +64,10 @@ router.get('/search', async (req: Request, res: Response) => {
   });
 
   res.json({ success: true, data: entries });
-});
+}));
 
 // Create knowledge entry
-router.post('/', validate(createKnowledgeSchema), async (req: Request, res: Response) => {
+router.post('/', validate(createKnowledgeSchema), asyncHandler(async (req: Request, res: Response) => {
   const data = (req as any).validatedBody;
 
   const entry = await prisma.knowledgeEntry.create({
@@ -86,10 +86,10 @@ router.post('/', validate(createKnowledgeSchema), async (req: Request, res: Resp
   });
 
   res.status(201).json({ success: true, data: entry });
-});
+}));
 
 // Update knowledge entry (with version history)
-router.put('/:id', validate(updateKnowledgeSchema), async (req: Request, res: Response) => {
+router.put('/:id', validate(updateKnowledgeSchema), asyncHandler(async (req: Request, res: Response) => {
   const id = paramId(req);
   const data = (req as any).validatedBody;
 
@@ -125,10 +125,10 @@ router.put('/:id', validate(updateKnowledgeSchema), async (req: Request, res: Re
   });
 
   res.json({ success: true, data: entry });
-});
+}));
 
 // Delete knowledge entry
-router.delete('/:id', async (req: Request, res: Response) => {
+router.delete('/:id', asyncHandler(async (req: Request, res: Response) => {
   const id = paramId(req);
 
   const existing = await prisma.knowledgeEntry.findUnique({ where: { id } });
@@ -148,6 +148,6 @@ router.delete('/:id', async (req: Request, res: Response) => {
   });
 
   res.json({ success: true, message: 'Deleted' });
-});
+}));
 
 export default router;

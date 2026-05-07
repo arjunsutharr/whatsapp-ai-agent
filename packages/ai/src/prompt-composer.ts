@@ -20,6 +20,10 @@ export class PromptComposer {
     // Core personality and rules
     segments.push(parts.coreRules);
 
+    // Language instruction FIRST — primacy effect for strongest compliance
+    const langRule = parts.languageRule || this.buildAutoLanguageRule();
+    segments.push(`## CRITICAL: Language Matching\n${langRule}`);
+
     // Business context from BusinessProfile
     if (parts.businessContext) {
       segments.push(`## Business Context\n${parts.businessContext}`);
@@ -38,13 +42,6 @@ export class PromptComposer {
     // Conversation summary
     if (parts.memorySummary) {
       segments.push(`## Conversation Context\n${parts.memorySummary}`);
-    }
-
-    // Language instruction — specific detected language or auto-detect
-    if (parts.languageRule) {
-      segments.push(`## Language\n${parts.languageRule}`);
-    } else {
-      segments.push(`## Language\n${this.buildAutoLanguageRule()}`);
     }
 
     // Safety rules (always last — highest priority via recency)
@@ -69,10 +66,19 @@ export class PromptComposer {
       lines.push(`For escalation, direct customers to: ${profile.supportContact}.`);
     }
 
-    lines.push(`When escalating: "${profile.escalationMessage}"`);
+    lines.push(`When escalating, translate this message into the customer's language: "${profile.escalationMessage}"`);
 
-    if (profile.policies) {
-      lines.push(`Business policies: ${JSON.stringify(profile.policies)}`);
+    // Include only key contact/link policies, not detailed business data (RAG handles that)
+    if (profile.policies && typeof profile.policies === 'object') {
+      const p = profile.policies as Record<string, unknown>;
+      const essentialKeys = ['phone', 'email', 'website', 'location', 'registration', 'subscriptions', 'googleMaps'];
+      const essentials: Record<string, unknown> = {};
+      for (const key of essentialKeys) {
+        if (p[key]) essentials[key] = p[key];
+      }
+      if (Object.keys(essentials).length > 0) {
+        lines.push(`Contact & links: ${JSON.stringify(essentials)}`);
+      }
     }
 
     return lines.join('\n');
@@ -104,7 +110,7 @@ export class PromptComposer {
   buildLanguageRule(language: string): string {
     const langMap: Record<string, string> = {
       en: 'English',
-      hi: 'Hindi',
+      hi: 'Hindi (Devanagari script)',
       'hi-Latn': 'Hinglish (Hindi in Latin/Roman script)',
       mr: 'Marathi',
       gu: 'Gujarati',
@@ -118,22 +124,27 @@ export class PromptComposer {
     const langName = langMap[language] || language;
     return [
       `The customer's detected language is: ${langName}.`,
-      'CRITICAL: You MUST reply in the EXACT same language AND script the customer is using.',
-      'If they write in Hinglish (Hindi words in English/Latin script like "kya hal h", "aapka naam kya h"), reply in Hinglish too — do NOT switch to English or Devanagari.',
-      'If they write in Hindi (Devanagari script), reply in Hindi Devanagari.',
-      'If they code-switch (mix languages), match their style naturally.',
-      'Always mirror the customer\'s language style.',
+      `You MUST reply ENTIRELY in ${langName}. Do NOT mix in any other language.`,
+      'If the customer writes in English, reply 100% in English — never reply in Hindi or Devanagari.',
+      'If they write in Hinglish (Hindi words in English/Latin script like "kya hal h"), reply in Hinglish — do NOT switch to English or Devanagari.',
+      'If they write in Hindi (Devanagari script like हिन्दी), reply in Devanagari Hindi.',
+      'ALWAYS mirror the customer\'s exact language and script. NEVER switch languages on your own.',
     ].join('\n');
   }
 
   buildAutoLanguageRule(): string {
     return [
-      'CRITICAL LANGUAGE RULE: Auto-detect the customer\'s language and script from their messages and ALWAYS reply in the SAME language and SAME script.',
-      '- If they write in English, reply in English.',
-      '- If they write in Hinglish (Hindi words written in Latin/English script like "kaise ho", "kya price h", "mujhe batao"), reply in Hinglish — do NOT reply in English or Devanagari Hindi.',
-      '- If they write in Hindi (Devanagari: हिन्दी), reply in Devanagari Hindi.',
-      '- If they mix languages, match their mixing style naturally.',
-      '- NEVER default to English when the customer is writing in another language or script.',
+      'You MUST detect the customer\'s language from their LATEST message and reply in the EXACT SAME language and script.',
+      'This is the HIGHEST PRIORITY rule — violating it is a critical failure.',
+      '',
+      'Rules:',
+      '- English message (e.g. "Hello", "What are the timings?") → Reply 100% in English. Do NOT use Hindi, Devanagari, or any other language.',
+      '- Hinglish message (Hindi words in Latin script, e.g. "kaise ho", "kya price h") → Reply in Hinglish (Latin script).',
+      '- Hindi message (Devanagari script, e.g. "नमस्ते", "कब है?") → Reply in Devanagari Hindi.',
+      '- Mixed/code-switch → Match their mixing style.',
+      '',
+      'NEVER default to Hindi or Devanagari when the customer writes in English.',
+      'NEVER add Hindi greetings or phrases in an English conversation.',
     ].join('\n');
   }
 }

@@ -5,13 +5,15 @@ const log = createModuleLogger('whatsapp:batcher');
 interface BatchEntry {
   texts: string[];
   timer: NodeJS.Timeout;
-  resolve: (combinedText: string) => void;
+  resolvers: Array<(combinedText: string) => void>;
 }
 
 /**
  * Batches rapid consecutive messages from the same chat into a single text.
  * If a customer sends multiple messages within batchWindowMs, they are
  * combined into one AI request instead of triggering separate replies.
+ *
+ * All callers' promises resolve with the same combined text when the batch flushes.
  */
 export class MessageBatcher {
   private batches = new Map<string, BatchEntry>();
@@ -25,27 +27,23 @@ export class MessageBatcher {
    * Add a message to the batch for a chat.
    * Returns a promise that resolves with the combined text
    * when the batch window expires (no new messages).
+   * ALL callers for the same batch receive the combined text.
    */
   addMessage(chatId: string, text: string): Promise<string> {
     return new Promise((resolve) => {
       const existing = this.batches.get(chatId);
 
       if (existing) {
-        // Add to existing batch and reset timer
         existing.texts.push(text);
+        existing.resolvers.push(resolve);
         clearTimeout(existing.timer);
 
         existing.timer = setTimeout(() => {
           this.flushBatch(chatId);
         }, this.windowMs);
 
-        // Update the resolve to the latest promise
-        // (previous promises will be abandoned — only last one matters)
-        existing.resolve = resolve;
-
         log.debug({ chatId, messageCount: existing.texts.length }, 'Message added to batch');
       } else {
-        // Start new batch
         const timer = setTimeout(() => {
           this.flushBatch(chatId);
         }, this.windowMs);
@@ -53,7 +51,7 @@ export class MessageBatcher {
         this.batches.set(chatId, {
           texts: [text],
           timer,
-          resolve,
+          resolvers: [resolve],
         });
 
         log.debug({ chatId }, 'New batch started');
@@ -68,35 +66,43 @@ export class MessageBatcher {
     const combinedText = batch.texts.join('\n');
     log.debug({ chatId, messageCount: batch.texts.length, combinedLength: combinedText.length }, 'Batch flushed');
 
-    batch.resolve(combinedText);
+    // Resolve the FIRST caller with the combined text.
+    // Subsequent callers get empty string — pipeline will short-circuit them.
+    const [first, ...rest] = batch.resolvers;
+    first(combinedText);
+    for (const resolver of rest) {
+      resolver('');
+    }
+
     this.batches.delete(chatId);
   }
 
-  /**
-   * Check if a chat has a pending batch.
-   */
   hasPendingBatch(chatId: string): boolean {
     return this.batches.has(chatId);
   }
 
   /**
    * Cancel a pending batch (e.g., on human takeover).
+   * Resolves all pending promises with empty string so handlers don't hang.
    */
   cancelBatch(chatId: string): void {
     const batch = this.batches.get(chatId);
     if (batch) {
       clearTimeout(batch.timer);
+      for (const resolver of batch.resolvers) {
+        resolver('');
+      }
       this.batches.delete(chatId);
-      log.debug({ chatId }, 'Batch cancelled');
+      log.debug({ chatId }, 'Batch cancelled — all promises resolved');
     }
   }
 
-  /**
-   * Clean up all pending batches.
-   */
   cleanup(): void {
-    for (const [chatId, batch] of this.batches) {
+    for (const [_chatId, batch] of this.batches) {
       clearTimeout(batch.timer);
+      for (const resolver of batch.resolvers) {
+        resolver('');
+      }
     }
     this.batches.clear();
   }

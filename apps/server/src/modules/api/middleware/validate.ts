@@ -28,3 +28,13 @@ export function validate(schema: ZodSchema, target: 'body' | 'query' | 'params' 
     next();
   };
 }
+
+/**
+ * Wraps an async Express route handler to catch errors.
+ * Express 4 does NOT auto-catch async rejections — requests hang forever without this.
+ */
+export function asyncHandler(fn: (req: Request, res: Response, next: NextFunction) => Promise<void>) {
+  return (req: Request, res: Response, next: NextFunction) => {
+    fn(req, res, next).catch(next);
+  };
+}

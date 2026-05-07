@@ -1,12 +1,13 @@
 import { Router, type Request, type Response } from 'express';
 import { prisma, ChatStatus } from '@repo/database';
 import { authMiddleware } from '../middleware/auth.js';
+import { asyncHandler } from '../middleware/validate.js';
 
 const router = Router();
 router.use(authMiddleware);
 
 // Dashboard statistics
-router.get('/stats', async (_req: Request, res: Response) => {
+router.get('/stats', asyncHandler(async (_req: Request, res: Response) => {
   const now = new Date();
   const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
   const yesterday = new Date(today.getTime() - 24 * 60 * 60 * 1000);
@@ -51,25 +52,31 @@ router.get('/stats', async (_req: Request, res: Response) => {
       costToday: tokenUsage?.totalCost || 0,
     },
   });
-});
+}));
 
 // Dashboard metrics (charts data)
-router.get('/metrics', async (req: Request, res: Response) => {
+router.get('/metrics', asyncHandler(async (req: Request, res: Response) => {
   const days = parseInt(req.query.days as string) || 7;
   const startDate = new Date();
   startDate.setDate(startDate.getDate() - days);
 
-  const [tokenUsageByDay, aiLogsByDay, handoffCount, failureCount] = await Promise.all([
+  // Use raw SQL for proper date grouping — Prisma groupBy on DateTime
+  // groups by exact timestamp which is useless for charts
+  const [tokenUsageByDay, responseTimeByDay, handoffCount, failureCount, totalAiCalls] = await Promise.all([
     prisma.tokenUsage.findMany({
       where: { date: { gte: startDate } },
       orderBy: { date: 'asc' },
     }),
-    prisma.aiLog.groupBy({
-      by: ['createdAt'],
-      where: { createdAt: { gte: startDate } },
-      _avg: { responseTime: true },
-      _count: true,
-    }),
+    prisma.$queryRaw<Array<{ date: string; avg_response_time: number; count: bigint }>>`
+      SELECT
+        DATE("createdAt") as date,
+        AVG("responseTime") as avg_response_time,
+        COUNT(*)::int as count
+      FROM "AiLog"
+      WHERE "createdAt" >= ${startDate}
+      GROUP BY DATE("createdAt")
+      ORDER BY date ASC
+    `,
     prisma.auditLog.count({
       where: {
         action: 'TAKEOVER_ACTIVATED',
@@ -82,17 +89,20 @@ router.get('/metrics', async (req: Request, res: Response) => {
         createdAt: { gte: startDate },
       },
     }),
+    prisma.aiLog.count({
+      where: { createdAt: { gte: startDate } },
+    }),
   ]);
-
-  const totalAiCalls = await prisma.aiLog.count({
-    where: { createdAt: { gte: startDate } },
-  });
 
   res.json({
     success: true,
     data: {
       tokenUsageByDay,
-      responseTimeByDay: aiLogsByDay,
+      responseTimeByDay: responseTimeByDay.map((r) => ({
+        date: r.date,
+        avgResponseTimeMs: Math.round(Number(r.avg_response_time) || 0),
+        count: Number(r.count),
+      })),
       handoffRate: totalAiCalls > 0 ? (handoffCount / totalAiCalls * 100).toFixed(1) : 0,
       failureRate: totalAiCalls > 0 ? (failureCount / totalAiCalls * 100).toFixed(1) : 0,
       totalAiCalls,
@@ -100,6 +110,6 @@ router.get('/metrics', async (req: Request, res: Response) => {
       failureCount,
     },
   });
-});
+}));
 
 export default router;

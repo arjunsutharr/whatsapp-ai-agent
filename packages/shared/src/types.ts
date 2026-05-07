@@ -167,12 +167,15 @@ export interface NotificationProvider {
 export type SSEEventType =
   | 'chat:new'
   | 'chat:updated'
+  | 'chat:escalation'
   | 'message:new'
   | 'draft:new'
   | 'takeover:triggered'
   | 'connection:status'
   | 'budget:warning'
-  | 'circuit:status';
+  | 'circuit:status'
+  | 'ai:error'
+  | 'whatsapp:qr';
 
 export interface SSEEvent {
   type: SSEEventType;

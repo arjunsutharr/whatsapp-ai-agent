@@ -12,8 +12,13 @@
     "seed": "tsx prisma/seed.ts",
     "seed:knowledge": "tsx prisma/seed-knowledge.ts",
     "seed:spanda": "tsx prisma/update-spanda.ts",
+    "seed:all": "tsx prisma/seed.ts && tsx prisma/update-spanda.ts && tsx prisma/seed-knowledge.ts",
+    "setup": "prisma generate && prisma db push --skip-generate && tsx prisma/seed.ts && tsx prisma/update-spanda.ts && tsx prisma/seed-knowledge.ts",
     "studio": "prisma studio",
     "build": "tsc"
+  },
+  "prisma": {
+    "seed": "tsx prisma/seed.ts"
   },
   "dependencies": {
     "@prisma/client": "^6.6.0"

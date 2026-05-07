@@ -1,16 +1,27 @@
 import Redis from 'ioredis';
+import { randomUUID } from 'crypto';
 import { createModuleLogger } from './logger.js';
 
 const log = createModuleLogger('mutex');
 
+// Lua script for safe release — only deletes if value matches (ownership check)
+const RELEASE_SCRIPT = `
+  if redis.call("get", KEYS[1]) == ARGV[1] then
+    return redis.call("del", KEYS[1])
+  else
+    return 0
+  end
+`;
+
 /**
  * Redis-backed per-chat conversation lock with automatic timeout.
  * Ensures only one AI generation runs per chat at a time.
- * Auto-releases after timeoutMs to prevent deadlocks from crashes.
+ * Uses ownership tokens to prevent one caller from releasing another's lock.
  */
 export class ChatMutex {
   private redis: Redis;
   private timeoutMs: number;
+  private locks = new Map<string, string>(); // chatId → ownerToken
 
   constructor(redis: Redis, timeoutMs: number = 60000) {
     this.redis = redis;
@@ -19,11 +30,14 @@ export class ChatMutex {
 
   /**
    * Acquire lock for a chat. Returns true if acquired, false if already held.
+   * Stores a unique ownership token so only the acquirer can release.
    */
   async acquire(chatId: string): Promise<boolean> {
     const key = `mutex:chat:${chatId}`;
-    const result = await this.redis.set(key, Date.now().toString(), 'PX', this.timeoutMs, 'NX');
+    const token = randomUUID();
+    const result = await this.redis.set(key, token, 'PX', this.timeoutMs, 'NX');
     if (result === 'OK') {
+      this.locks.set(chatId, token);
       log.debug({ chatId }, 'Mutex acquired');
       return true;
     }
@@ -32,11 +46,24 @@ export class ChatMutex {
   }
 
   /**
-   * Release lock for a chat.
+   * Release lock for a chat — only if we still own it.
+   * Safe against expired-then-reacquired locks.
    */
   async release(chatId: string): Promise<void> {
     const key = `mutex:chat:${chatId}`;
-    await this.redis.del(key);
+    const token = this.locks.get(chatId);
+    if (!token) {
+      log.debug({ chatId }, 'No local lock token — skipping release');
+      return;
+    }
+
+    try {
+      await this.redis.eval(RELEASE_SCRIPT, 1, key, token);
+    } catch (err) {
+      log.warn({ chatId, error: err instanceof Error ? err.message : String(err) }, 'Mutex release error');
+    }
+
+    this.locks.delete(chatId);
     log.debug({ chatId }, 'Mutex released');
   }
 

@@ -1,4 +1,5 @@
 import type { proto } from '@whiskeysockets/baileys';
+import type Redis from 'ioredis';
 import { prisma, SenderType, ChatStatus } from '@repo/database';
 import { createCorrelationLogger } from '../../infra/logger.js';
 import { validateMessage, type ValidatedMessage } from './message-validator.js';
@@ -21,6 +22,7 @@ interface HandlerDependencies {
   deduplicator: MessageDeduplicator;
   batcher: MessageBatcher;
   sseManager: SSEManager;
+  redis: Redis;
   processPipeline: (chatId: string, text: string, correlationId: string) => Promise<void>;
 }
 
@@ -53,6 +55,15 @@ export function createMessageHandler(deps: HandlerDependencies) {
       messageType: validated.messageType,
       hasAttachment: validated.hasAttachment,
     }, 'Processing message');
+
+    // 3.5. Customer rate limiting (skip for outgoing messages)
+    if (!validated.fromMe) {
+      const rateLimited = await checkCustomerRateLimit(deps.redis, validated.phoneNumber);
+      if (rateLimited) {
+        log.warn({ phoneNumber: validated.phoneNumber }, 'Customer rate limited — skipping');
+        return;
+      }
+    }
 
     // 4. Handle outgoing human messages (auto-detect human takeover)
     if (validated.fromMe) {
@@ -90,6 +101,9 @@ export function createMessageHandler(deps: HandlerDependencies) {
     // 8. Batch messages (wait for rapid-message window)
     const combinedText = await deps.batcher.addMessage(chat.id, textForAI);
 
+    // Skip if this was a duplicate batched message (only first resolver gets text)
+    if (!combinedText) return;
+
     // 9. Route to AI pipeline
     await deps.processPipeline(chat.id, combinedText, correlationId);
   };
@@ -119,6 +133,7 @@ async function handleOutgoingHumanMessage(
       data: {
         status: ChatStatus.HUMAN_ACTIVE,
         aiDisabledReason: 'handoff',
+        unreadCount: 0, // Human is actively reading — clear unread
       },
     });
 
@@ -192,4 +207,23 @@ async function storeMessage(
       attachmentType: msg.attachmentType,
     },
   });
+}
+
+/**
+ * Per-customer rate limiting using Redis INCR + TTL.
+ * Returns true if the customer has exceeded the rate limit.
+ */
+async function checkCustomerRateLimit(redis: Redis, phoneNumber: string): Promise<boolean> {
+  const settings = await prisma.settings.findUnique({ where: { id: 'default' } });
+  const maxPerMin = settings?.customerRateLimitPerMin || 15;
+
+  const key = `ratelimit:customer:${phoneNumber}`;
+  const count = await redis.incr(key);
+
+  // Set TTL on first increment
+  if (count === 1) {
+    await redis.expire(key, 60);
+  }
+
+  return count > maxPerMin;
 }

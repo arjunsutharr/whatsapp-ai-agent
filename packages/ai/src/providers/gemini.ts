@@ -15,13 +15,8 @@ export class GeminiProvider implements AIProvider {
   }
 
   async isAvailable(): Promise<boolean> {
-    try {
-      const model = this.client.getGenerativeModel({ model: 'gemini-2.5-flash' });
-      await model.generateContent('ping');
-      return true;
-    } catch {
-      return false;
-    }
+    // Don't waste API quota on health pings — circuit breaker handles failures
+    return true;
   }
 
   async generateResponse(params: GenerateParams): Promise<AIResponse> {
@@ -81,11 +76,50 @@ export class GeminiProvider implements AIProvider {
       }));
   }
 
+  /**
+   * Heuristic-based confidence estimation.
+   * Checks for hedging language, uncertainty, escalation, and response quality signals.
+   */
   private estimateConfidence(text: string, _response: unknown): number {
-    // Basic confidence heuristic — will be enhanced with structured output later
-    if (!text || text.length < 10) return 0.3;
-    if (text.includes("I'm not sure") || text.includes("I don't know")) return 0.4;
-    if (text.includes('Let me connect you') || text.includes('team member')) return 0.5;
-    return 0.85;
+    if (!text || text.length < 10) return 0.2;
+
+    let score = 0.85;
+
+    // Hedging / uncertainty language
+    const hedgingPatterns = [
+      /\bI('m| am) not (sure|certain|aware)\b/i,
+      /\bI don'?t (know|have|think)\b/i,
+      /\b(maybe|perhaps|possibly|might be|could be)\b/i,
+      /\b(not sure|uncertain|unclear)\b/i,
+      /\bI (think|believe|guess)\b/i,
+      /\b(mujhe nahi pata|shayad|ho sakta hai)\b/i,
+    ];
+    for (const p of hedgingPatterns) {
+      if (p.test(text)) { score -= 0.15; break; }
+    }
+
+    // Escalation to human = lower confidence (AI couldn't handle it)
+    const escalationPatterns = [
+      /\b(connect you|team member|contact us|reach out|call us)\b/i,
+      /\b(team se baat|call kar)\b/i,
+    ];
+    for (const p of escalationPatterns) {
+      if (p.test(text)) { score -= 0.1; break; }
+    }
+
+    // Very short response — might be incomplete
+    if (text.length < 30) score -= 0.1;
+
+    // Multiple question marks in response — AI is asking back instead of answering
+    const questionMarks = (text.match(/\?/g) || []).length;
+    if (questionMarks >= 2) score -= 0.1;
+
+    // Apology patterns (usually means AI is struggling)
+    if (/\b(sorry|apolog|maaf)\b/i.test(text)) score -= 0.05;
+
+    // Very long response — may be over-explaining / hallucinating
+    if (text.length > 800) score -= 0.05;
+
+    return Math.max(0.1, Math.min(1.0, score));
   }
 }

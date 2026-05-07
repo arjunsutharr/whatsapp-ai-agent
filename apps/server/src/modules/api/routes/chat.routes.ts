@@ -2,19 +2,18 @@ import { Router, type Request, type Response } from 'express';
 import { prisma, ChatStatus, SenderType } from '@repo/database';
 import { updateChatSchema, sendMessageSchema, chatListQuerySchema } from '@repo/shared';
 import { authMiddleware } from '../middleware/auth.js';
-import { validate } from '../middleware/validate.js';
+import { validate, asyncHandler } from '../middleware/validate.js';
 
 const router = Router();
 router.use(authMiddleware);
 
-// Helper to extract param as string (Express 5 types return string | string[])
 function paramId(req: Request): string {
   const id = req.params.id;
   return Array.isArray(id) ? id[0] : id;
 }
 
 // List chats with search, filter, pagination
-router.get('/', validate(chatListQuerySchema, 'query'), async (req: Request, res: Response) => {
+router.get('/', validate(chatListQuerySchema, 'query'), asyncHandler(async (req: Request, res: Response) => {
   const { page, pageSize, search, status, hasUnread } = (req as any).validatedQuery;
 
   const where: any = {};
@@ -46,10 +45,10 @@ router.get('/', validate(chatListQuerySchema, 'query'), async (req: Request, res
     pageSize,
     totalPages: Math.ceil(total / pageSize),
   });
-});
+}));
 
 // Get single chat with recent messages
-router.get('/:id', async (req: Request, res: Response) => {
+router.get('/:id', asyncHandler(async (req: Request, res: Response) => {
   const id = paramId(req);
   const chat = await prisma.chat.findUnique({
     where: { id },
@@ -78,10 +77,10 @@ router.get('/:id', async (req: Request, res: Response) => {
   (chat as any).messages.reverse();
 
   res.json({ success: true, data: chat });
-});
+}));
 
 // Update chat (status, notes, tags, etc.)
-router.patch('/:id', validate(updateChatSchema), async (req: Request, res: Response) => {
+router.patch('/:id', validate(updateChatSchema), asyncHandler(async (req: Request, res: Response) => {
   const id = paramId(req);
   const data = (req as any).validatedBody;
 
@@ -121,10 +120,10 @@ router.patch('/:id', validate(updateChatSchema), async (req: Request, res: Respo
   });
 
   res.json({ success: true, data: updated });
-});
+}));
 
 // Get paginated messages for a chat
-router.get('/:id/messages', async (req: Request, res: Response) => {
+router.get('/:id/messages', asyncHandler(async (req: Request, res: Response) => {
   const id = paramId(req);
   const page = parseInt(req.query.page as string) || 1;
   const pageSize = parseInt(req.query.pageSize as string) || 50;
@@ -147,10 +146,10 @@ router.get('/:id/messages', async (req: Request, res: Response) => {
     pageSize,
     totalPages: Math.ceil(total / pageSize),
   });
-});
+}));
 
-// Send manual reply
-router.post('/:id/messages', validate(sendMessageSchema), async (req: Request, res: Response) => {
+// Send manual reply (stores in DB — WhatsApp send is via /api/chats/:id/send in index.ts)
+router.post('/:id/messages', validate(sendMessageSchema), asyncHandler(async (req: Request, res: Response) => {
   const id = paramId(req);
   const { content } = (req as any).validatedBody;
 
@@ -179,16 +178,29 @@ router.post('/:id/messages', validate(sendMessageSchema), async (req: Request, r
   });
 
   res.json({ success: true, data: message });
-});
+}));
 
-// Clear conversation context
-router.delete('/:id/context', async (req: Request, res: Response) => {
+// Clear conversation context — resets AI memory for this chat
+router.delete('/:id/context', asyncHandler(async (req: Request, res: Response) => {
   const id = paramId(req);
+
+  // Clear summary
   await prisma.chat.update({ where: { id }, data: { conversationSummary: null } });
+
+  // Insert a context-reset marker — pipeline will only load messages after this
+  await prisma.message.create({
+    data: {
+      chatId: id,
+      senderType: SenderType.SYSTEM,
+      content: '--- CONTEXT CLEARED ---',
+    },
+  });
+
   await prisma.auditLog.create({
     data: { chatId: id, action: 'CONTEXT_CLEARED', performedBy: 'admin' },
   });
+
   res.json({ success: true, message: 'Context cleared' });
-});
+}));
 
 export default router;

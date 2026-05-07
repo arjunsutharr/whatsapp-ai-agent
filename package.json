@@ -11,8 +11,10 @@
     "db:generate": "pnpm --filter @repo/database generate",
     "db:push": "pnpm --filter @repo/database push",
     "db:seed": "pnpm --filter @repo/database seed",
+    "db:seed:all": "pnpm --filter @repo/database seed:all",
     "db:seed:knowledge": "pnpm --filter @repo/database seed:knowledge",
     "db:seed:spanda": "pnpm --filter @repo/database seed:spanda",
+    "db:setup": "pnpm --filter @repo/database setup",
     "db:studio": "pnpm --filter @repo/database studio",
     "clean": "turbo clean && rm -rf node_modules"
   },

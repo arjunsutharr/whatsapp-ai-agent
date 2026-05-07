@@ -1,8 +1,8 @@
 import { Router, type Request, type Response } from 'express';
 import { prisma } from '@repo/database';
-import { updateFeatureFlagSchema } from '@repo/shared';
+import { updateFeatureFlagSchema, AUDIT_ACTIONS } from '@repo/shared';
 import { authMiddleware } from '../middleware/auth.js';
-import { validate } from '../middleware/validate.js';
+import { validate, asyncHandler } from '../middleware/validate.js';
 
 const router = Router();
 router.use(authMiddleware);
@@ -13,15 +13,15 @@ function paramKey(req: Request): string {
 }
 
 // List all feature flags
-router.get('/', async (_req: Request, res: Response) => {
+router.get('/', asyncHandler(async (_req: Request, res: Response) => {
   const flags = await prisma.featureFlag.findMany({
     orderBy: { key: 'asc' },
   });
   res.json({ success: true, data: flags });
-});
+}));
 
 // Update a feature flag
-router.patch('/:key', validate(updateFeatureFlagSchema), async (req: Request, res: Response) => {
+router.patch('/:key', validate(updateFeatureFlagSchema), asyncHandler(async (req: Request, res: Response) => {
   const key = paramKey(req);
   const { enabled } = (req as any).validatedBody;
 
@@ -38,13 +38,13 @@ router.patch('/:key', validate(updateFeatureFlagSchema), async (req: Request, re
 
   await prisma.auditLog.create({
     data: {
-      action: 'FEATURE_FLAG_TOGGLED',
+      action: AUDIT_ACTIONS.FLAG_TOGGLED,
       details: { key, previousEnabled: existing.enabled, newEnabled: enabled },
       performedBy: 'admin',
     },
   });
 
   res.json({ success: true, data: flag });
-});
+}));
 
 export default router;

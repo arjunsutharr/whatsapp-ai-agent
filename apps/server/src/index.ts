@@ -3,7 +3,7 @@ import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
 import Redis from 'ioredis';
-import { prisma } from '@repo/database';
+import { prisma, ChatStatus, SenderType } from '@repo/database';
 import { GeminiProvider, CircuitBreakerProvider, AIService, PromptComposer, ResponseSanitizer } from '@repo/ai';
 import { createModuleLogger } from './infra/logger.js';
 import { initGracefulShutdown, onShutdown } from './infra/shutdown.js';
@@ -93,7 +93,7 @@ async function main() {
   const aiService = new AIService({
     provider: circuitBreaker,
     fallbackMessage: fallbackTemplate?.message || "I'm having trouble right now. Our team will help you shortly.",
-    maxRetries: 1,
+    maxRetries: 0, // 0 for free tier (saves quota), increase to 1-2 on paid tier
   });
 
   const promptComposer = new PromptComposer();
@@ -129,6 +129,7 @@ async function main() {
     deduplicator,
     batcher,
     sseManager,
+    redis,
     processPipeline,
   });
 
@@ -189,23 +190,50 @@ async function main() {
     res.json({ success: true, message: 'AI resumed' });
   });
 
-  // Send manual reply via WhatsApp — wired to chat routes
+  // Send manual reply via WhatsApp + store in DB
   app.post('/api/chats/:id/send', authMiddleware, async (req, res) => {
-    const { content } = req.body as { content?: string };
-    if (!content) { res.status(400).json({ success: false, error: 'Content required' }); return; }
+    try {
+      const { content } = req.body as { content?: string };
+      if (!content) { res.status(400).json({ success: false, error: 'Content required' }); return; }
 
-    const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
-    const chat = await prisma.chat.findUnique({ where: { id } });
-    if (!chat) { res.status(404).json({ success: false, error: 'Chat not found' }); return; }
+      const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+      const chat = await prisma.chat.findUnique({ where: { id } });
+      if (!chat) { res.status(404).json({ success: false, error: 'Chat not found' }); return; }
 
-    const sock = whatsappClient.getSocket();
-    if (!sock || !whatsappClient.isReady()) {
-      res.status(503).json({ success: false, error: 'WhatsApp not connected' }); return;
+      const sock = whatsappClient.getSocket();
+      if (!sock || !whatsappClient.isReady()) {
+        res.status(503).json({ success: false, error: 'WhatsApp not connected' }); return;
+      }
+
+      const jid = chat.remoteJid || `${chat.phoneNumber}@s.whatsapp.net`;
+      await sock.sendMessage(jid, { text: content });
+
+      // Store the message in DB
+      await prisma.message.create({
+        data: { chatId: chat.id, senderType: SenderType.HUMAN, content },
+      });
+
+      // Update chat metadata
+      await prisma.chat.update({
+        where: { id: chat.id },
+        data: { lastMessage: content, lastMessageAt: new Date(), lastActivityAt: new Date() },
+      });
+
+      // Audit log
+      await prisma.auditLog.create({
+        data: {
+          chatId: chat.id,
+          action: 'MANUAL_REPLY',
+          details: { contentLength: content.length, sentViaWhatsApp: true },
+          performedBy: 'admin',
+        },
+      });
+
+      res.json({ success: true, message: 'Sent and stored' });
+    } catch (err) {
+      log.error({ error: err instanceof Error ? err.message : String(err) }, 'Send message failed');
+      res.status(500).json({ success: false, error: 'Failed to send message' });
     }
-
-    const jid = chat.remoteJid || `${chat.phoneNumber}@s.whatsapp.net`;
-    await sock.sendMessage(jid, { text: content });
-    res.json({ success: true, message: 'Sent' });
   });
 
   // WhatsApp control endpoints
@@ -254,12 +282,41 @@ async function main() {
     );
   });
 
+  // ===== Periodic Tasks =====
+
+  // Stale conversation reset — every hour, reset idle HUMAN_ACTIVE chats back to AI_ACTIVE
+  const staleResetInterval = setInterval(async () => {
+    try {
+      const settings = await prisma.settings.findUnique({ where: { id: 'default' } });
+      const staleHours = settings?.staleResetHours || 24;
+      const cutoff = new Date(Date.now() - staleHours * 60 * 60 * 1000);
+
+      const staleChats = await prisma.chat.updateMany({
+        where: {
+          status: ChatStatus.HUMAN_ACTIVE,
+          lastActivityAt: { lt: cutoff },
+        },
+        data: {
+          status: ChatStatus.AI_ACTIVE,
+          aiDisabledReason: null,
+        },
+      });
+
+      if (staleChats.count > 0) {
+        log.info({ count: staleChats.count, staleHours }, 'Reset stale HUMAN_ACTIVE chats to AI_ACTIVE');
+      }
+    } catch (err) {
+      log.warn({ error: err instanceof Error ? err.message : String(err) }, 'Stale reset task failed');
+    }
+  }, 60 * 60 * 1000); // Every hour
+
   // ===== Graceful Shutdown =====
   initGracefulShutdown();
   onShutdown(async () => { log.info('Closing HTTP server...'); server.close(); });
   onShutdown(async () => { log.info('Disconnecting WhatsApp...'); await whatsappClient.disconnect(); });
   onShutdown(async () => { log.info('Cleaning up SSE...'); sseManager.cleanup(); });
   onShutdown(async () => { log.info('Cleaning up batcher...'); batcher.cleanup(); });
+  onShutdown(async () => { log.info('Stopping periodic tasks...'); clearInterval(staleResetInterval); });
   onShutdown(async () => { log.info('Closing Redis...'); redis.disconnect(); });
   onShutdown(async () => { log.info('Closing database...'); await prisma.$disconnect(); });
 

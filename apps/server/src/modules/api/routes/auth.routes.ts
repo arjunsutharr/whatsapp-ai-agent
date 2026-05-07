@@ -9,8 +9,18 @@ import { createModuleLogger } from '../../../infra/logger.js';
 const log = createModuleLogger('routes:auth');
 const router = Router();
 
-// Simple in-memory rate limiting for login
+// In-memory rate limiting for login with auto-cleanup
 const loginAttempts = new Map<string, { count: number; resetAt: number }>();
+
+// Cleanup expired entries every 5 minutes
+setInterval(() => {
+  const now = Date.now();
+  for (const [ip, entry] of loginAttempts) {
+    if (now >= entry.resetAt) {
+      loginAttempts.delete(ip);
+    }
+  }
+}, 5 * 60 * 1000);
 
 router.post('/login', validate(loginSchema), async (req: Request, res: Response) => {
   const ip = req.ip || 'unknown';
@@ -32,8 +42,20 @@ router.post('/login', validate(loginSchema), async (req: Request, res: Response)
     return;
   }
 
-  // Simple password comparison (not hashed in env for simplicity)
-  if (password !== adminPassword) {
+  // Support both bcrypt-hashed and plaintext passwords for migration ease.
+  // If ADMIN_PASSWORD starts with "$2", treat it as a bcrypt hash.
+  // Otherwise, do direct comparison (for dev/simple setups).
+  let isValid = false;
+  if (adminPassword.startsWith('$2')) {
+    isValid = await bcrypt.compare(password, adminPassword);
+  } else {
+    isValid = password === adminPassword;
+    if (isValid && process.env.NODE_ENV === 'production') {
+      log.warn('ADMIN_PASSWORD is plaintext in production — hash it with bcrypt for security');
+    }
+  }
+
+  if (!isValid) {
     // Track failed attempt
     const current = loginAttempts.get(ip) || { count: 0, resetAt: now + 15 * 60 * 1000 };
     current.count++;

@@ -1,0 +1,158 @@
+/**
+ * AI-powered intent parser for booking conversations.
+ * Uses a lightweight Gemini call to understand user intent in context,
+ * then returns structured data for the deterministic engine.
+ */
+
+import { GoogleGenerativeAI } from '@google/generative-ai';
+import { createModuleLogger } from '../../infra/logger.js';
+
+const log = createModuleLogger('booking:intent');
+
+let model: ReturnType<InstanceType<typeof GoogleGenerativeAI>['getGenerativeModel']> | null = null;
+
+function getModel() {
+  if (!model) {
+    const keys = (process.env.GEMINI_API_KEYS || process.env.GEMINI_API_KEY || '').split(',').filter(Boolean);
+    if (keys.length === 0) throw new Error('No Gemini API keys configured');
+    const ai = new GoogleGenerativeAI(keys[0]);
+    model = ai.getGenerativeModel({
+      model: 'gemini-2.0-flash',
+      generationConfig: { maxOutputTokens: 100, temperature: 0 },
+    });
+  }
+  return model;
+}
+
+export type BookingStep = 'ASK_DATE' | 'ASK_TIME' | 'CONFIRM' | 'CANCEL_CONFIRM' | 'RESCHEDULE_DATE' | 'RESCHEDULE_TIME';
+
+export interface ParsedBookingIntent {
+  action: 'select_option' | 'provide_date' | 'provide_time' | 'confirm' | 'deny' | 'cancel_flow' | 'unknown';
+  value?: string; // The extracted value (option number, date text, time text)
+  raw: string;
+}
+
+const STEP_PROMPTS: Record<BookingStep, string> = {
+  ASK_DATE: `You are parsing a user's reply during an appointment booking flow.
+The user was shown 3 date options:
+1. Tomorrow
+2. Day after tomorrow
+3. Other Date
+
+They may also type a date directly like "next Monday", "15/05", "friday", etc.
+They may also want to cancel the booking flow.
+
+Parse the user's message and respond with EXACTLY one line in this format:
+ACTION:VALUE
+
+Where ACTION is one of:
+- select_option:1 (if they pick option 1 / tomorrow / first one / pehla)
+- select_option:2 (if they pick option 2 / day after / second / doosra)
+- select_option:3 (if they pick option 3 / other / different / koi aur)
+- provide_date:THEIR_DATE_TEXT (if they typed a specific date like "next monday", "15 may", "friday")
+- cancel_flow (if they want to stop/exit/cancel the booking)
+- unknown (if you cannot determine intent)
+
+Examples:
+"1" → select_option:1
+"first one" → select_option:1
+"pehla wala" → select_option:1
+"tomorrow" → select_option:1
+"the second one" → select_option:2
+"other" → select_option:3
+"next friday" → provide_date:next friday
+"15/05" → provide_date:15/05
+"nahi chahiye" → cancel_flow
+"never mind" → cancel_flow`,
+
+  ASK_TIME: `You are parsing a user's reply during appointment slot selection.
+The user was shown numbered time slots (e.g., 1. 02:00 PM - 02:30 PM, 2. 03:00 PM, etc.)
+
+Parse the user's message and respond with EXACTLY one line:
+ACTION:VALUE
+
+Where ACTION is one of:
+- select_option:N (if they pick slot number N, or say "first", "third", etc.)
+- provide_time:TIME_TEXT (if they specify a time like "3pm", "afternoon", "morning slot")
+- cancel_flow (if they want to stop/exit)
+- unknown
+
+Examples:
+"2" → select_option:2
+"the third one" → select_option:3
+"teesra" → select_option:3
+"3pm" → provide_time:3pm
+"morning" → provide_time:morning
+"leave it" → cancel_flow`,
+
+  CONFIRM: `You are parsing a user's reply to confirm an appointment.
+The user was asked to confirm (Yes/No).
+
+Parse the user's message and respond with EXACTLY one line:
+ACTION
+
+Where ACTION is one of:
+- confirm (if yes/ok/sure/haan/ha/book it/ji/theek hai/done)
+- deny (if no/nahi/change/different/naa/cancel this)
+- cancel_flow (if they want to exit entirely)
+- unknown
+
+Examples:
+"yes" → confirm
+"1" → confirm
+"sure thing" → confirm
+"ha bhai" → confirm
+"no change it" → deny
+"2" → deny
+"nahi" → deny
+"cancel" → cancel_flow`,
+
+  CANCEL_CONFIRM: `Parse the user's reply to confirm cancellation.
+ACTION: confirm | deny | unknown`,
+
+  RESCHEDULE_DATE: `Same as ASK_DATE. Parse date selection.
+ACTION:VALUE format: select_option:N | provide_date:TEXT | cancel_flow | unknown`,
+
+  RESCHEDULE_TIME: `Same as ASK_TIME. Parse slot selection.
+ACTION:VALUE format: select_option:N | provide_time:TEXT | cancel_flow | unknown`,
+};
+
+export async function parseBookingIntent(
+  step: BookingStep,
+  userMessage: string,
+): Promise<ParsedBookingIntent> {
+  try {
+    const prompt = `${STEP_PROMPTS[step]}\n\nUser message: "${userMessage}"\n\nRespond with ONLY the ACTION:VALUE line, nothing else.`;
+
+    const result = await getModel().generateContent(prompt);
+    const response = result.response.text().trim();
+
+    log.debug({ step, userMessage, parsed: response }, 'Intent parsed');
+
+    return parseResponse(response, userMessage);
+  } catch (err: any) {
+    log.warn({ step, userMessage, error: err.message }, 'Intent parsing failed — falling back');
+    return { action: 'unknown', raw: userMessage };
+  }
+}
+
+function parseResponse(response: string, raw: string): ParsedBookingIntent {
+  const line = response.split('\n')[0].trim();
+
+  if (line === 'confirm') return { action: 'confirm', raw };
+  if (line === 'deny') return { action: 'deny', raw };
+  if (line === 'cancel_flow') return { action: 'cancel_flow', raw };
+  if (line === 'unknown') return { action: 'unknown', raw };
+
+  if (line.startsWith('select_option:')) {
+    return { action: 'select_option', value: line.split(':')[1], raw };
+  }
+  if (line.startsWith('provide_date:')) {
+    return { action: 'provide_date', value: line.substring('provide_date:'.length).trim(), raw };
+  }
+  if (line.startsWith('provide_time:')) {
+    return { action: 'provide_time', value: line.substring('provide_time:'.length).trim(), raw };
+  }
+
+  return { action: 'unknown', raw };
+}

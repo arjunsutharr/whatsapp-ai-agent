@@ -13,6 +13,16 @@ import { Send, Bot, User, Cpu, AlertTriangle, ArrowLeft, Tag, StickyNote, Trash2
 import Link from "next/link";
 import { api } from "@/lib/api";
 
+function formatPhone(phone: string): string {
+  if (phone.length > 12) return phone;
+  if (phone.length >= 10) {
+    const cc = phone.slice(0, phone.length - 10);
+    const rest = phone.slice(phone.length - 10);
+    return `+${cc} ${rest.slice(0, 5)} ${rest.slice(5)}`;
+  }
+  return `+${phone}`;
+}
+
 const SENDER_COLORS: Record<string, string> = {
   USER: "bg-zinc-700", AI: "bg-emerald-600", HUMAN: "bg-blue-600", SYSTEM: "bg-amber-600/80",
 };
@@ -122,9 +132,12 @@ export default function ChatDetailPage({ params }: { params: Promise<{ id: strin
     <div className="space-y-4">
       <div className="flex items-center gap-4">
         <Link href="/dashboard/chats"><Button variant="ghost" size="sm"><ArrowLeft className="w-4 h-4" /></Button></Link>
+        <div className="w-10 h-10 rounded-full bg-muted flex items-center justify-center text-sm font-medium flex-shrink-0">
+          {chat.customerName?.[0]?.toUpperCase() || chat.phoneNumber.slice(-2)}
+        </div>
         <div className="flex-1">
-          <h1 className="text-lg font-bold">{chat.customerName || chat.phoneNumber}</h1>
-          <p className="text-xs text-muted-foreground">{chat.phoneNumber} {chat.language ? `· ${chat.language}` : ""}</p>
+          <h1 className="text-lg font-bold">{chat.customerName || formatPhone(chat.phoneNumber)}</h1>
+          <p className="text-xs text-muted-foreground">{formatPhone(chat.phoneNumber)} {chat.language ? `· ${chat.language}` : ""}</p>
         </div>
         {chat.aiDisabledReason && <Badge variant="outline" className="bg-amber-500/10 text-amber-400 border-amber-500/20"><AlertTriangle className="w-3 h-3 mr-1" />{chat.aiDisabledReason}</Badge>}
       </div>

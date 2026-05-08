@@ -14,6 +14,7 @@ export interface ValidatedMessage {
   hasAttachment: boolean;
   attachmentType: string | null;
   messageType: string;
+  pushName: string | null; // WhatsApp contact/push name
 }
 
 /**
@@ -107,6 +108,28 @@ export function validateMessage(
   } else if (message.contactMessage) {
     text = `👤 Contact: ${message.contactMessage.displayName || 'Unknown'}`;
     messageType = 'CONTACT';
+  } else if (message.buttonsResponseMessage) {
+    text = message.buttonsResponseMessage.selectedButtonId || message.buttonsResponseMessage.selectedDisplayText || '';
+    messageType = 'BUTTON_RESPONSE';
+  } else if (message.listResponseMessage) {
+    text = message.listResponseMessage.singleSelectReply?.selectedRowId || message.listResponseMessage.title || '';
+    messageType = 'LIST_RESPONSE';
+  } else if (message.templateButtonReplyMessage) {
+    text = (message.templateButtonReplyMessage as any).selectedId || (message.templateButtonReplyMessage as any).selectedDisplayText || '';
+    messageType = 'BUTTON_RESPONSE';
+  } else if (message.interactiveResponseMessage) {
+    try {
+      const body = (message.interactiveResponseMessage as any).nativeFlowResponseMessage?.paramsJson;
+      if (body) {
+        const parsed = JSON.parse(body);
+        text = parsed.id || parsed.flow_token || JSON.stringify(parsed);
+      } else {
+        text = '';
+      }
+    } catch {
+      text = '';
+    }
+    messageType = 'INTERACTIVE_RESPONSE';
   } else {
     // Unsupported message type
     log.debug({ remoteJid }, 'Skipping unsupported message type');
@@ -133,5 +156,6 @@ export function validateMessage(
     hasAttachment,
     attachmentType,
     messageType,
+    pushName: msg.pushName || null,
   };
 }

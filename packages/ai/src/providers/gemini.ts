@@ -1,28 +1,44 @@
 import {
-  GoogleGenerativeAI,
   type GenerativeModel,
   type Content,
   type GenerateContentResult,
 } from '@google/generative-ai';
 import type { AIProvider, GenerateParams, AIResponse, ConversationMessage } from '@repo/shared';
+import { KeyRotator, type KeyRotatorStats } from './key-rotator.js';
 
 export class GeminiProvider implements AIProvider {
   public readonly name = 'gemini';
-  private client: GoogleGenerativeAI;
+  private keyRotator: KeyRotator;
 
-  constructor(apiKey: string) {
-    this.client = new GoogleGenerativeAI(apiKey);
+  constructor(apiKeys: string[], cooldownMs?: number) {
+    this.keyRotator = new KeyRotator(apiKeys, cooldownMs);
   }
 
   async isAvailable(): Promise<boolean> {
     // Don't waste API quota on health pings — circuit breaker handles failures
-    return true;
+    return !this.keyRotator.allExhausted();
+  }
+
+  /**
+   * Get key usage stats for dashboard API.
+   */
+  getKeyStats(): KeyRotatorStats {
+    return this.keyRotator.getStats();
   }
 
   async generateResponse(params: GenerateParams): Promise<AIResponse> {
-    const { messages, systemPrompt, model, timeoutMs, maxOutputLength } = params;
+    let { messages, systemPrompt, model, timeoutMs, maxOutputLength } = params;
 
-    const genModel: GenerativeModel = this.client.getGenerativeModel({
+    // Flash-only enforcement — prevent accidental Pro usage
+    const ALLOWED_MODELS = ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-1.5-flash'];
+    if (!ALLOWED_MODELS.includes(model)) {
+      model = 'gemini-2.5-flash';
+    }
+
+    // Get active client from key rotator
+    const client = this.keyRotator.getActiveClient();
+
+    const genModel: GenerativeModel = client.getGenerativeModel({
       model,
       systemInstruction: systemPrompt,
       generationConfig: {
@@ -48,10 +64,16 @@ export class GeminiProvider implements AIProvider {
       const text = response.text();
       const usage = response.usageMetadata;
 
+      const promptTokens = usage?.promptTokenCount ?? 0;
+      const completionTokens = usage?.candidatesTokenCount ?? 0;
+
+      // Record success with token count
+      this.keyRotator.recordSuccess(promptTokens + completionTokens);
+
       return {
         content: text,
-        promptTokens: usage?.promptTokenCount ?? 0,
-        completionTokens: usage?.candidatesTokenCount ?? 0,
+        promptTokens,
+        completionTokens,
         model,
         provider: this.name,
         confidence: this.estimateConfidence(text, response),
@@ -59,6 +81,9 @@ export class GeminiProvider implements AIProvider {
       };
     } catch (error: unknown) {
       clearTimeout(timeout);
+
+      // Record failure — KeyRotator auto-rotates on quota errors
+      this.keyRotator.recordFailure(error);
 
       if (error instanceof Error && error.name === 'AbortError') {
         throw new Error(`Gemini request timed out after ${timeoutMs}ms`);

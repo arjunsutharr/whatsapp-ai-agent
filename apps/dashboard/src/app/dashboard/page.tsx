@@ -9,7 +9,7 @@ import { Separator } from "@/components/ui/separator";
 import {
   MessageSquare, Bot, Users, PauseCircle, AlertTriangle, Clock,
   Zap, Shield, TrendingUp, Activity, PlayCircle, ChevronRight,
-  Brain, Coins, BarChart3,
+  Brain, Coins, BarChart3, Key, RotateCw,
 } from "lucide-react";
 import { api } from "@/lib/api";
 import Link from "next/link";
@@ -31,6 +31,23 @@ interface Metrics {
   failureCount: number;
 }
 
+interface ApiKeyStats {
+  activeKeyIndex: number;
+  activeKeyLabel: string;
+  totalKeys: number;
+  exhaustedKeys: number;
+  keys: {
+    index: number;
+    label: string;
+    totalRequests: number;
+    totalTokens: number;
+    failures: number;
+    lastUsed: number | null;
+    exhausted: boolean;
+    exhaustedAt: number | null;
+  }[];
+}
+
 async function fetchApi(path: string, token: string) {
   const res = await fetch(`${API_URL}${path}`, {
     headers: { Authorization: `Bearer ${token}` },
@@ -41,6 +58,7 @@ async function fetchApi(path: string, token: string) {
 export default function DashboardPage() {
   const [stats, setStats] = useState<Stats | null>(null);
   const [metrics, setMetrics] = useState<Metrics | null>(null);
+  const [keyStats, setKeyStats] = useState<ApiKeyStats | null>(null);
   const [recentAudit, setRecentAudit] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [pausing, setPausing] = useState(false);
@@ -54,11 +72,13 @@ export default function DashboardPage() {
       api.getMetrics(token, 7),
       fetchApi("/api/audit-logs?pageSize=5", token),
       api.getSettings(token),
-    ]).then(([s, m, a, settings]) => {
+      fetchApi("/api/dashboard/api-keys", token),
+    ]).then(([s, m, a, settings, keys]) => {
       if (s.success) setStats(s.data);
       if (m.success) setMetrics(m.data);
       if (a.success) setRecentAudit(a.data);
       if (settings.success) setIsPaused(settings.data.emergencyPauseAll);
+      if (keys.success && keys.data) setKeyStats(keys.data);
     }).finally(() => setLoading(false));
   }, []);
 
@@ -219,6 +239,65 @@ export default function DashboardPage() {
           </CardContent>
         </Card>
       </div>
+
+      {/* API Key Rotation Status */}
+      {keyStats && (
+        <Card className="border-border/50">
+          <CardHeader className="pb-2 flex flex-row items-center justify-between">
+            <CardTitle className="text-sm flex items-center gap-2">
+              <Key className="w-4 h-4 text-amber-400" />API Key Rotation
+            </CardTitle>
+            <Badge variant="outline" className="text-xs gap-1">
+              <RotateCw className="w-3 h-3" />
+              {keyStats.totalKeys - keyStats.exhaustedKeys}/{keyStats.totalKeys} active
+            </Badge>
+          </CardHeader>
+          <CardContent>
+            <div className="space-y-2">
+              {keyStats.keys.map((key) => {
+                const isActive = key.index === keyStats.activeKeyIndex;
+                return (
+                  <div
+                    key={key.index}
+                    className={`flex items-center justify-between py-2 px-3 rounded-lg transition-colors ${
+                      isActive
+                        ? "bg-emerald-500/10 border border-emerald-500/30"
+                        : key.exhausted
+                        ? "bg-red-500/10 border border-red-500/20"
+                        : "bg-muted/30"
+                    }`}
+                  >
+                    <div className="flex items-center gap-3">
+                      <div className={`w-2 h-2 rounded-full ${
+                        isActive ? "bg-emerald-400 animate-pulse" :
+                        key.exhausted ? "bg-red-400" : "bg-muted-foreground/30"
+                      }`} />
+                      <span className="text-sm font-medium">{key.label}</span>
+                      {isActive && (
+                        <Badge className="bg-emerald-500/20 text-emerald-400 border-emerald-500/30 text-[10px] px-1.5 py-0">
+                          ACTIVE
+                        </Badge>
+                      )}
+                      {key.exhausted && (
+                        <Badge className="bg-red-500/20 text-red-400 border-red-500/30 text-[10px] px-1.5 py-0">
+                          EXHAUSTED
+                        </Badge>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-4 text-xs text-muted-foreground">
+                      <span>{key.totalRequests} req</span>
+                      <span>{key.totalTokens > 999 ? `${(key.totalTokens / 1000).toFixed(1)}k` : key.totalTokens} tokens</span>
+                      {key.failures > 0 && (
+                        <span className="text-red-400">{key.failures} fail</span>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </CardContent>
+        </Card>
+      )}
 
       {/* Recent Activity */}
       <Card className="border-border/50">

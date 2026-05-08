@@ -8,6 +8,7 @@ import { Separator } from "@/components/ui/separator";
 import {
   LayoutDashboard, MessageSquare, Settings, LogOut, Bot,
   Wifi, WifiOff, AlertTriangle, Smartphone, BookOpen, ScrollText,
+  CalendarDays,
 } from "lucide-react";
 import { useSSE } from "@/hooks/use-sse";
 
@@ -15,6 +16,7 @@ const NAV = [
   { href: "/dashboard", label: "Dashboard", icon: LayoutDashboard },
   { href: "/dashboard/connect", label: "Connect", icon: Smartphone },
   { href: "/dashboard/chats", label: "Chats", icon: MessageSquare },
+  { href: "/dashboard/booking", label: "Booking", icon: CalendarDays },
   { href: "/dashboard/knowledge", label: "Knowledge", icon: BookOpen },
   { href: "/dashboard/audit", label: "Audit Logs", icon: ScrollText },
   { href: "/dashboard/settings", label: "Settings", icon: Settings },
@@ -28,6 +30,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   const [sseConnected, setSseConnected] = useState(false);
   const [waStatus, setWaStatus] = useState("disconnected");
   const [emergencyPaused, setEmergencyPaused] = useState(false);
+  const [unseenCount, setUnseenCount] = useState(0);
 
   useEffect(() => {
     const t = localStorage.getItem("token");
@@ -35,12 +38,30 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
     setToken(t);
   }, [router]);
 
+  const fetchUnseenCount = useCallback(async () => {
+    if (!token) return;
+    try {
+      const res = await api.getStats(token);
+      setUnseenCount(res.data.unseenChats ?? 0);
+    } catch { /* ignore */ }
+  }, [token]);
+
+  useEffect(() => {
+    if (!token) return;
+    fetchUnseenCount();
+    const interval = setInterval(fetchUnseenCount, 30000);
+    return () => clearInterval(interval);
+  }, [token, fetchUnseenCount]);
+
   const handleSSEEvent = useCallback((type: string, data: any) => {
     if (type === "connection:status") {
       if (data?.whatsapp) setWaStatus(data.whatsapp);
       if (data?.emergencyPause !== undefined) setEmergencyPaused(data.emergencyPause);
     }
-  }, []);
+    if (type === "chat:new" || type === "message:new" || type === "chat:updated") {
+      fetchUnseenCount();
+    }
+  }, [fetchUnseenCount]);
 
   useSSE({ token: token || "", onEvent: handleSSEEvent, onConnectionChange: setSseConnected });
 
@@ -86,6 +107,11 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
               <Link key={item.href} href={item.href}>
                 <Button variant={active ? "secondary" : "ghost"} className={`w-full justify-start gap-3 ${active ? "bg-emerald-500/10 text-emerald-400" : ""}`}>
                   <item.icon className="w-4 h-4" />{item.label}
+                  {item.label === "Chats" && unseenCount > 0 && (
+                    <span className="ml-auto inline-flex items-center justify-center min-w-5 h-5 px-1.5 rounded-full bg-emerald-500 text-white text-[10px] font-bold leading-none">
+                      {unseenCount > 99 ? "99+" : unseenCount}
+                    </span>
+                  )}
                 </Button>
               </Link>
             );
@@ -107,7 +133,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
         <div className="md:hidden flex border-b border-border/50">
           {NAV.map((item) => {
             const active = pathname === item.href || (item.href !== "/dashboard" && pathname.startsWith(item.href));
-            return <Link key={item.href} href={item.href} className="flex-1"><Button variant="ghost" className={`w-full rounded-none h-12 ${active ? "text-emerald-400 border-b-2 border-emerald-400" : "text-muted-foreground"}`}><item.icon className="w-4 h-4" /></Button></Link>;
+            return <Link key={item.href} href={item.href} className="flex-1"><Button variant="ghost" className={`w-full rounded-none h-12 relative ${active ? "text-emerald-400 border-b-2 border-emerald-400" : "text-muted-foreground"}`}><item.icon className="w-4 h-4" />{item.label === "Chats" && unseenCount > 0 && <span className="absolute top-1 right-1 min-w-4 h-4 px-1 rounded-full bg-emerald-500 text-white text-[9px] font-bold flex items-center justify-center">{unseenCount > 99 ? "99+" : unseenCount}</span>}</Button></Link>;
           })}
         </div>
         <div className="p-4 md:p-8">{children}</div>

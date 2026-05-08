@@ -8,7 +8,7 @@ import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/com
 import { Badge } from "@/components/ui/badge";
 import {
   Smartphone, RefreshCw, Wifi, WifiOff, Loader2,
-  CheckCircle2, XCircle, QrCode, Unplug, Phone, User, Globe,
+  CheckCircle2, XCircle, QrCode, Unplug, Phone, User, Globe, LogOut,
 } from "lucide-react";
 import { Separator } from "@/components/ui/separator";
 
@@ -112,6 +112,31 @@ export default function ConnectPage() {
     }
   };
 
+  const [showLogoutConfirm, setShowLogoutConfirm] = useState(false);
+  const [clearDataOnLogout, setClearDataOnLogout] = useState(false);
+
+  const handleLogout = async () => {
+    if (!token) return;
+    if (!showLogoutConfirm) {
+      setShowLogoutConfirm(true);
+      return;
+    }
+    setActionLoading("logout");
+    setError(null);
+    try {
+      await api.logoutWhatsApp(token, clearDataOnLogout);
+      setQrData(null);
+      setAccountInfo(null);
+      setConnectionState("disconnected");
+      setShowLogoutConfirm(false);
+      setClearDataOnLogout(false);
+    } catch (err: any) {
+      setError(err.message || "Failed to logout");
+    } finally {
+      setActionLoading(null);
+    }
+  };
+
   const statusConfig: Record<ConnectionState, { label: string; color: string; icon: typeof Wifi; bgGlow: string }> = {
     connected: { label: "Connected", color: "text-emerald-400", icon: CheckCircle2, bgGlow: "shadow-emerald-500/20" },
     disconnected: { label: "Disconnected", color: "text-red-400", icon: XCircle, bgGlow: "shadow-red-500/20" },
@@ -155,6 +180,7 @@ export default function ConnectPage() {
             </div>
             <div className="flex gap-2">
               {connectionState === "connected" ? (
+                <>
                 <Button
                   variant="outline"
                   size="sm"
@@ -169,6 +195,21 @@ export default function ConnectPage() {
                   )}
                   Disconnect
                 </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={handleLogout}
+                  disabled={actionLoading !== null}
+                  className="border-amber-500/30 text-amber-400 hover:bg-amber-500/10 hover:text-amber-300"
+                >
+                  {actionLoading === "logout" ? (
+                    <Loader2 className="w-4 h-4 animate-spin mr-2" />
+                  ) : (
+                    <LogOut className="w-4 h-4 mr-2" />
+                  )}
+                  Switch Device
+                </Button>
+                </>
               ) : (
                 <Button
                   variant="outline"
@@ -195,6 +236,68 @@ export default function ConnectPage() {
         <div className="p-4 rounded-xl bg-red-500/10 border border-red-500/20 text-red-400 text-sm">
           {error}
         </div>
+      )}
+
+      {/* Switch Device Confirmation */}
+      {showLogoutConfirm && (
+        <Card className="border-amber-500/30 bg-amber-500/5">
+          <CardContent className="pt-6 space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-amber-500/10 flex items-center justify-center flex-shrink-0">
+                <LogOut className="w-5 h-5 text-amber-400" />
+              </div>
+              <div>
+                <h3 className="font-semibold text-amber-400">Switch WhatsApp Device</h3>
+                <p className="text-sm text-muted-foreground mt-1">
+                  This will unlink the current WhatsApp number. You&apos;ll need to scan a new QR code to connect a different device.
+                </p>
+              </div>
+            </div>
+
+            <Separator />
+
+            <label className="flex items-center gap-3 cursor-pointer p-3 rounded-lg bg-background/50 hover:bg-background/80 transition-colors">
+              <input
+                type="checkbox"
+                checked={clearDataOnLogout}
+                onChange={(e) => setClearDataOnLogout(e.target.checked)}
+                className="w-4 h-4 rounded border-border accent-red-500"
+              />
+              <div>
+                <p className="text-sm font-medium">Clear all chats and logs</p>
+                <p className="text-xs text-muted-foreground">
+                  Delete all conversations, messages, AI logs, and usage data. This cannot be undone.
+                </p>
+              </div>
+            </label>
+
+            <div className="flex gap-2 justify-end">
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => { setShowLogoutConfirm(false); setClearDataOnLogout(false); }}
+              >
+                Cancel
+              </Button>
+              <Button
+                size="sm"
+                onClick={handleLogout}
+                disabled={actionLoading === "logout"}
+                className={clearDataOnLogout 
+                  ? "bg-red-600 hover:bg-red-700" 
+                  : "bg-amber-600 hover:bg-amber-700"
+                }
+              >
+                {actionLoading === "logout" ? (
+                  <Loader2 className="w-4 h-4 animate-spin mr-2" />
+                ) : (
+                  <LogOut className="w-4 h-4 mr-2" />
+                )}
+                {clearDataOnLogout ? "Logout & Clear Data" : "Confirm Logout"}
+              </Button>
+            </div>
+          </CardContent>
+        </Card>
       )}
 
       {/* QR Code Section */}

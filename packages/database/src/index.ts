@@ -10,11 +10,22 @@ export type {
   AiLog,
   AuditLog,
   TokenUsage,
+  Appointment,
+  AvailabilityRule,
+  ExceptionDay,
+  BlockedSlot,
+  AppointmentReminder,
+  GoogleCalendarConfig,
+  BookingSettings,
 } from '@prisma/client';
 export {
   ChatStatus,
   SenderType,
   MessageType,
+  AppointmentStatus,
+  ReminderType,
+  ReminderStatus,
+  CalendarSyncStatus,
 } from '@prisma/client';
 
 import { PrismaClient } from '@prisma/client';

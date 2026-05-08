@@ -12,6 +12,14 @@ router.get('/stats', asyncHandler(async (_req: Request, res: Response) => {
   const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
   const yesterday = new Date(today.getTime() - 24 * 60 * 60 * 1000);
 
+  const botFilter: any = {};
+  const { getWhatsAppClient } = await import('../../../infra/service-registry.js');
+  const waClient = getWhatsAppClient();
+  const botAccount = waClient?.getAccountInfo();
+  if (botAccount?.phoneNumber) {
+    botFilter.botNumber = botAccount.phoneNumber;
+  }
+
   const [
     totalChats,
     activeChats24h,
@@ -22,6 +30,7 @@ router.get('/stats', asyncHandler(async (_req: Request, res: Response) => {
     messagesToday,
     avgResponseTime,
     tokenUsage,
+    unseenChats,
   ] = await Promise.all([
     prisma.chat.count(),
     prisma.chat.count({ where: { lastMessageAt: { gte: yesterday } } }),
@@ -35,6 +44,7 @@ router.get('/stats', asyncHandler(async (_req: Request, res: Response) => {
       _avg: { responseTime: true },
     }),
     prisma.tokenUsage.findUnique({ where: { date: today } }),
+    prisma.chat.count({ where: { ...botFilter, unreadCount: { gt: 0 } } }),
   ]);
 
   res.json({
@@ -50,6 +60,7 @@ router.get('/stats', asyncHandler(async (_req: Request, res: Response) => {
       avgResponseTimeMs: Math.round(avgResponseTime._avg.responseTime || 0),
       tokenUsageToday: tokenUsage?.totalTokens || 0,
       costToday: tokenUsage?.totalCost || 0,
+      unseenChats,
     },
   });
 }));
@@ -110,6 +121,20 @@ router.get('/metrics', asyncHandler(async (req: Request, res: Response) => {
       failureCount,
     },
   });
+}));
+
+// API Key rotation stats
+router.get('/api-keys', asyncHandler(async (_req: Request, res: Response) => {
+  const { getGeminiProvider } = await import('../../../infra/service-registry.js');
+  const provider = getGeminiProvider();
+
+  if (!provider) {
+    res.json({ success: true, data: null });
+    return;
+  }
+
+  const stats = provider.getKeyStats();
+  res.json({ success: true, data: stats });
 }));
 
 export default router;

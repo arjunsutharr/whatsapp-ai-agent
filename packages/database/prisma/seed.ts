@@ -112,6 +112,33 @@ async function main() {
   }
   console.log('  ✓ Feature flags created');
 
+  // Booking settings
+  await prisma.bookingSettings.upsert({
+    where: { id: 'default' },
+    update: {},
+    create: { id: 'default' },
+  });
+  console.log('  ✓ Booking settings created');
+
+  // Default availability rules (Mon-Sat, 10AM-6PM, 30 min slots)
+  for (let day = 1; day <= 6; day++) {
+    const existing = await prisma.availabilityRule.findFirst({ where: { weekday: day } });
+    if (!existing) {
+      await prisma.availabilityRule.create({
+        data: {
+          weekday: day,
+          startTime: '10:00',
+          endTime: '18:00',
+          slotDurationMinutes: 30,
+          bufferMinutes: 15,
+          isEnabled: true,
+          label: 'Regular Hours',
+        },
+      });
+    }
+  }
+  console.log('  ✓ Default availability rules created');
+
   console.log('✅ Seed complete!');
 }
 

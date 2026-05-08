@@ -10,6 +10,18 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Search, Bot, User, PauseCircle, CheckCircle } from "lucide-react";
 import { api } from "@/lib/api";
 
+function formatPhoneDisplay(phone: string): string {
+  // Handle LID JIDs (e.g. "68234246115380") — not a real phone number
+  if (phone.length > 12) return phone;
+  // Format: +91 75979 50508
+  if (phone.length >= 10) {
+    const cc = phone.slice(0, phone.length - 10);
+    const rest = phone.slice(phone.length - 10);
+    return `+${cc} ${rest.slice(0, 5)} ${rest.slice(5)}`;
+  }
+  return `+${phone}`;
+}
+
 const STATUS_CONFIG: Record<string, { label: string; color: string; icon: any }> = {
   AI_ACTIVE: { label: "AI", color: "bg-emerald-500/10 text-emerald-400 border-emerald-500/20", icon: Bot },
   HUMAN_ACTIVE: { label: "Human", color: "bg-blue-500/10 text-blue-400 border-blue-500/20", icon: User },
@@ -83,6 +95,8 @@ export default function ChatsPage() {
         ) : chats.map((chat) => {
           const cfg = STATUS_CONFIG[chat.status] || STATUS_CONFIG.AI_ACTIVE;
           const StatusIcon = cfg.icon;
+          const displayName = chat.customerName || formatPhoneDisplay(chat.phoneNumber);
+          const displayPhone = formatPhoneDisplay(chat.phoneNumber);
           return (
             <Link key={chat.id} href={`/dashboard/chats/${chat.id}`}>
               <Card className="p-4 hover:bg-card/70 transition-colors cursor-pointer border-border/50">
@@ -92,9 +106,12 @@ export default function ChatsPage() {
                   </div>
                   <div className="flex-1 min-w-0">
                     <div className="flex items-center gap-2">
-                      <span className="font-medium text-sm">{chat.customerName || chat.phoneNumber}</span>
+                      <span className="font-medium text-sm">{displayName}</span>
                       {chat.unreadCount > 0 && <Badge className="bg-emerald-500 text-white text-xs h-5 px-1.5">{chat.unreadCount}</Badge>}
                     </div>
+                    {chat.customerName && (
+                      <p className="text-xs text-muted-foreground/70 mt-0.5">{displayPhone}</p>
+                    )}
                     <p className="text-xs text-muted-foreground truncate mt-0.5">{chat.lastMessage || "No messages"}</p>
                   </div>
                   <div className="flex flex-col items-end gap-1">

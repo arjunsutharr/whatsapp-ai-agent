@@ -114,4 +114,95 @@ export const api = {
 
   disconnectWhatsApp: (token: string) =>
     apiFetch<{ success: boolean; message: string }>('/api/whatsapp/disconnect', { token, method: 'POST' }),
+
+  logoutWhatsApp: (token: string, clearData: boolean = false) =>
+    apiFetch<{ success: boolean; message: string }>('/api/whatsapp/logout', { 
+      token, 
+      method: 'POST',
+      body: JSON.stringify({ clearData }),
+    }),
+
+  // Booking — Slots
+  getBookingSlots: (token: string, date: string, timezone = 'Asia/Kolkata') =>
+    apiFetch<{ success: boolean; data: any[] }>(`/api/booking/slots?date=${date}&timezone=${timezone}`, { token }),
+
+  // Booking — Appointments
+  getAppointments: (token: string, params?: Record<string, string>) => {
+    const query = params ? '?' + new URLSearchParams(params).toString() : '';
+    return apiFetch<{ success: boolean; data: any[]; total: number }>(`/api/booking/appointments${query}`, { token });
+  },
+
+  getAppointment: (token: string, id: string) =>
+    apiFetch<{ success: boolean; data: any }>(`/api/booking/appointments/${id}`, { token }),
+
+  createAppointment: (token: string, data: Record<string, unknown>) =>
+    apiFetch<{ success: boolean; data: any }>('/api/booking/appointments', {
+      token, method: 'POST', body: JSON.stringify(data),
+    }),
+
+  updateAppointmentStatus: (token: string, id: string, status: string) =>
+    apiFetch<{ success: boolean }>(`/api/booking/appointments/${id}`, {
+      token, method: 'PATCH', body: JSON.stringify({ status }),
+    }),
+
+  rescheduleAppointment: (token: string, id: string, data: Record<string, string>) =>
+    apiFetch<{ success: boolean; data: any }>(`/api/booking/appointments/${id}/reschedule`, {
+      token, method: 'POST', body: JSON.stringify(data),
+    }),
+
+  // Booking — Availability
+  getAvailability: (token: string) =>
+    apiFetch<{ success: boolean; data: { rules: any[]; exceptionDays: any[] } }>('/api/booking/availability', { token }),
+
+  updateAvailability: (token: string, rules: any[]) =>
+    apiFetch<{ success: boolean; data: any[] }>('/api/booking/availability', {
+      token, method: 'PUT', body: JSON.stringify({ rules }),
+    }),
+
+  deleteAvailabilityRule: (token: string, id: string) =>
+    apiFetch<{ success: boolean }>(`/api/booking/availability/${id}`, { token, method: 'DELETE' }),
+
+  // Booking — Exception Days
+  createExceptionDay: (token: string, data: Record<string, unknown>) =>
+    apiFetch<{ success: boolean; data: any }>('/api/booking/exception-days', {
+      token, method: 'POST', body: JSON.stringify(data),
+    }),
+
+  deleteExceptionDay: (token: string, id: string) =>
+    apiFetch<{ success: boolean }>(`/api/booking/exception-days/${id}`, { token, method: 'DELETE' }),
+
+  // Booking — Blocked Slots
+  getBlockedSlots: (token: string) =>
+    apiFetch<{ success: boolean; data: any[] }>('/api/booking/blocked-slots', { token }),
+
+  createBlockedSlot: (token: string, data: Record<string, unknown>) =>
+    apiFetch<{ success: boolean; data: any }>('/api/booking/blocked-slots', {
+      token, method: 'POST', body: JSON.stringify(data),
+    }),
+
+  deleteBlockedSlot: (token: string, id: string) =>
+    apiFetch<{ success: boolean }>(`/api/booking/blocked-slots/${id}`, { token, method: 'DELETE' }),
+
+  // Booking — Calendar
+  getCalendarAuthUrl: (token: string) =>
+    apiFetch<{ success: boolean; data: { url: string } }>('/api/booking/calendar/auth-url', { token }),
+
+  getCalendarStatus: (token: string) =>
+    apiFetch<{ success: boolean; data: any }>('/api/booking/calendar/status', { token }),
+
+  disconnectCalendar: (token: string) =>
+    apiFetch<{ success: boolean }>('/api/booking/calendar/disconnect', { token, method: 'POST' }),
+
+  // Booking — Settings
+  getBookingSettings: (token: string) =>
+    apiFetch<{ success: boolean; data: any }>('/api/booking/settings', { token }),
+
+  updateBookingSettings: (token: string, data: Record<string, unknown>) =>
+    apiFetch<{ success: boolean; data: any }>('/api/booking/settings', {
+      token, method: 'PUT', body: JSON.stringify(data),
+    }),
+
+  // Booking — Metrics
+  getBookingMetrics: (token: string) =>
+    apiFetch<{ success: boolean; data: any }>('/api/booking/metrics', { token }),
 };

@@ -58,6 +58,10 @@ model Chat {
   conversationSummary String?
   language            String?    // Detected language code (en, hi, etc.)
   shadowMode          Boolean    @default(false)
+  lastSummarizedAt    DateTime?  // When conversation was last summarized
+  summaryMessageCount Int        @default(0) // Messages at time of last summary
+  conversationMode    String?    // faq | booking | support | escalation — used for prompt routing
+  botNumber           String?    // The bot's WhatsApp number that owns this chat
   createdAt           DateTime   @default(now())
   updatedAt           DateTime   @updatedAt
 
@@ -69,6 +73,7 @@ model Chat {
   @@index([lastMessageAt(sort: Desc)])
   @@index([status])
   @@index([lastActivityAt])
+  @@index([botNumber])
 }
 
 model Message {
@@ -251,6 +256,11 @@ model AiLog {
   success          Boolean  @default(true)
   errorMessage     String?
   wasFallback      Boolean  @default(false)
+  cacheHit         Boolean  @default(false)    // Served from response cache
+  staticResponse   Boolean  @default(false)    // Served from static FAQ/greeting responder
+  contextMessages  Int?                         // Number of messages in AI context
+  summaryUsed      Boolean  @default(false)    // Rolling summary was included
+  skipReason       String?                      // Why AI was skipped: static | cache | low_confidence | quiet_hours | emergency | quota | spam
   pipelineTimings  Json?    // Per-step timing breakdown
   createdAt        DateTime @default(now())
 
@@ -284,4 +294,156 @@ model TokenUsage {
   createdAt    DateTime @default(now())
 
   @@unique([date])
+}
+
+// ============================================
+// Booking System
+// ============================================
+
+enum AppointmentStatus {
+  PENDING
+  CONFIRMED
+  CANCELLED
+  RESCHEDULED
+  COMPLETED
+  NO_SHOW
+}
+
+enum ReminderType {
+  ADMIN_DAY_BEFORE
+  ADMIN_SAME_DAY
+  CUSTOMER_DAY_BEFORE
+  CUSTOMER_SAME_DAY
+}
+
+enum ReminderStatus {
+  SCHEDULED
+  SENT
+  FAILED
+  CANCELLED
+}
+
+enum CalendarSyncStatus {
+  PENDING
+  SYNCED
+  FAILED
+}
+
+model AvailabilityRule {
+  id                  String   @id @default(cuid())
+  weekday             Int      // 0=Sunday, 6=Saturday
+  startTime           String   // "10:00" (HH:mm in business tz)
+  endTime             String   // "18:00"
+  slotDurationMinutes Int      @default(30)
+  bufferMinutes       Int      @default(0)  // Gap between consecutive appointments
+  isEnabled           Boolean  @default(true)
+  timezone            String   @default("Asia/Kolkata")
+  label               String?  // "Morning Shift", "Evening Shift"
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  @@index([weekday])
+  @@index([isEnabled])
+}
+
+model ExceptionDay {
+  id          String   @id @default(cuid())
+  date        DateTime @db.Date    // The specific date
+  isAvailable Boolean  @default(false) // false=closed, true=custom hours
+  startTime   String?  // Override hours if isAvailable=true
+  endTime     String?
+  slotDurationMinutes Int?
+  bufferMinutes Int?
+  reason      String?  // "Diwali", "Special Event"
+  timezone    String   @default("Asia/Kolkata")
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@unique([date])
+}
+
+model Appointment {
+  id                  String              @id @default(cuid())
+  customerName        String
+  phoneNumber         String
+  startTimeUtc        DateTime
+  endTimeUtc          DateTime
+  timezone            String              @default("Asia/Kolkata")
+  status              AppointmentStatus   @default(PENDING)
+  notes               String?
+  googleEventId       String?
+  calendarSyncStatus  CalendarSyncStatus  @default(PENDING)
+  reminderScheduled   Boolean             @default(false)
+  createdBy           String              @default("customer") // customer | admin
+  rescheduledFromId   String?             // ID of original appointment if rescheduled
+  createdAt           DateTime            @default(now())
+  updatedAt           DateTime            @updatedAt
+
+  reminders AppointmentReminder[]
+
+  @@index([phoneNumber])
+  @@index([startTimeUtc])
+  @@index([status])
+  @@index([calendarSyncStatus])
+}
+
+model BlockedSlot {
+  id           String   @id @default(cuid())
+  startTimeUtc DateTime
+  endTimeUtc   DateTime
+  reason       String?
+  isRecurring  Boolean  @default(false) // For future recurring blocks
+  createdAt    DateTime @default(now())
+
+  @@index([startTimeUtc, endTimeUtc])
+}
+
+model AppointmentReminder {
+  id             String         @id @default(cuid())
+  appointmentId  String
+  reminderType   ReminderType
+  scheduledFor   DateTime
+  sentAt         DateTime?
+  status         ReminderStatus @default(SCHEDULED)
+  jobId          String?        // BullMQ job ID for cancellation
+  idempotencyKey String?        @unique // Prevent duplicate sends
+  attempts       Int            @default(0)
+  lastError      String?
+  createdAt      DateTime       @default(now())
+
+  appointment Appointment @relation(fields: [appointmentId], references: [id], onDelete: Cascade)
+
+  @@index([appointmentId])
+  @@index([scheduledFor])
+  @@index([status])
+}
+
+model GoogleCalendarConfig {
+  id                String   @id @default("default")
+  accessToken       String?  // Encrypted
+  refreshToken      String?  // Encrypted
+  calendarId        String?  // ID of dedicated "Spanda Appointments" calendar
+  tokenExpiry       DateTime?
+  isConnected       Boolean  @default(false)
+  encryptionIv      String?  // IV for AES decryption
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+}
+
+model BookingSettings {
+  id                       String   @id @default("default")
+  bookingEnabled           Boolean  @default(true)
+  aiBookingEnabled         Boolean  @default(true)
+  requireApproval          Boolean  @default(false) // Manual approval mode
+  maxDaysAhead             Int      @default(30)
+  minNoticeMinutes         Int      @default(120)   // 2 hours minimum
+  maxActivePerUser         Int      @default(3)
+  cooldownMinutes          Int      @default(5)
+  slotReservationMinutes   Int      @default(5)     // Temporary hold duration
+  businessTimezone         String   @default("Asia/Kolkata")
+  reminderDeliveryStart    String   @default("08:00") // Don't send before
+  reminderDeliveryEnd      String   @default("21:00") // Don't send after
+  adminWhatsappNumber      String?
+  createdAt                DateTime @default(now())
+  updatedAt                DateTime @updatedAt
 }

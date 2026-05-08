@@ -35,6 +35,7 @@ export class WhatsAppClient {
   private isWarming = false;
   private warmupTimerId: NodeJS.Timeout | null = null;
   private latestQR: string | null = null;
+  private isManualDisconnect = false; // Prevents auto-reconnect during manual disconnect/reconnect
 
   constructor(options: WhatsAppClientOptions) {
     this.options = options;
@@ -97,9 +98,15 @@ export class WhatsAppClient {
       const statusCode = (lastDisconnect?.error as any)?.output?.statusCode;
       const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
 
-      log.warn({ statusCode, shouldReconnect }, 'Connection closed');
+      log.warn({ statusCode, shouldReconnect, isManualDisconnect: this.isManualDisconnect }, 'Connection closed');
 
       this.updateConnectionState('disconnected');
+
+      // Don't auto-reconnect if this was a manual disconnect (reconnect() handles it)
+      if (this.isManualDisconnect) {
+        log.info('Skipping auto-reconnect — manual disconnect in progress');
+        return;
+      }
 
       if (shouldReconnect && this.reconnectAttempts < this.maxReconnectAttempts) {
         this.reconnectWithBackoff();
@@ -118,15 +125,21 @@ export class WhatsAppClient {
     }
   }
 
-  private async reconnectWithBackoff(): Promise<void> {
+  private reconnectWithBackoff(): void {
     this.reconnectAttempts++;
     const delay = Math.min(Math.pow(2, this.reconnectAttempts) * 1000, 30000);
 
     log.info({ attempt: this.reconnectAttempts, delayMs: delay }, 'Reconnecting...');
     this.updateConnectionState('reconnecting');
 
-    await new Promise((resolve) => setTimeout(resolve, delay));
-    await this.connect();
+    setTimeout(() => {
+      this.connect().catch((err) => {
+        log.error({ error: err instanceof Error ? err.message : String(err) }, 'Reconnect failed');
+        if (this.reconnectAttempts < this.maxReconnectAttempts) {
+          this.reconnectWithBackoff();
+        }
+      });
+    }, delay);
   }
 
   private startWarmup(): void {
@@ -179,8 +192,51 @@ export class WhatsAppClient {
   async reconnect(): Promise<void> {
     log.info('Manual reconnect requested');
     this.reconnectAttempts = 0;
+
+    // Set flag to prevent auto-reconnect from firing during disconnect
+    this.isManualDisconnect = true;
     await this.disconnect();
+    this.isManualDisconnect = false;
+
+    // Small delay to let Baileys fully clean up
+    await new Promise((resolve) => setTimeout(resolve, 1000));
     await this.connect();
+  }
+
+  /**
+   * Logout — clears saved session credentials so a different device can be linked.
+   * After logout, the next connect() will generate a fresh QR code.
+   */
+  async logout(): Promise<void> {
+    log.info('Logging out — clearing session credentials...');
+
+    this.isManualDisconnect = true;
+
+    // Close the socket with a "logged out" signal
+    if (this.sock) {
+      try {
+        await this.sock.logout();
+      } catch {
+        // If logout() fails, just end the connection
+        try { this.sock.end(undefined); } catch { /* ignore */ }
+      }
+      this.sock = null;
+    }
+
+    // Clear session files
+    const fs = await import('fs');
+    const path = await import('path');
+    const sessionPath = path.resolve(this.options.sessionDir);
+
+    if (fs.existsSync(sessionPath)) {
+      fs.rmSync(sessionPath, { recursive: true, force: true });
+      log.info({ sessionPath }, 'Session files cleared');
+    }
+
+    this.isManualDisconnect = false;
+    this.latestQR = null;
+    this.updateConnectionState('disconnected');
+    log.info('Logout complete — ready for new QR scan');
   }
 
   isWarmingUp(): boolean {
@@ -189,14 +245,72 @@ export class WhatsAppClient {
 
   async disconnect(): Promise<void> {
     log.info('Disconnecting WhatsApp client...');
+
+    // Prevent auto-reconnect when disconnect is called directly
+    this.isManualDisconnect = true;
+
     if (this.warmupTimerId) {
       clearTimeout(this.warmupTimerId);
     }
     if (this.sock) {
-      this.sock.end(undefined);
+      try {
+        this.sock.end(undefined);
+      } catch (err) {
+        log.warn({ error: err instanceof Error ? err.message : String(err) }, 'Error during disconnect');
+      }
       this.sock = null;
     }
     this.updateConnectionState('disconnected');
+    this.isManualDisconnect = false;
     log.info('WhatsApp client disconnected');
   }
+
+  /**
+   * Send a message with quick-reply buttons (max 3 buttons).
+   */
+  async sendButtonMessage(
+    jid: string,
+    body: string,
+    buttons: { id: string; text: string }[],
+    footer?: string,
+  ): Promise<void> {
+    if (!this.sock || !this.isReady()) return;
+
+    const buttonRows = buttons.slice(0, 3).map(b => ({
+      buttonId: b.id,
+      buttonText: { displayText: b.text },
+      type: 1 as const,
+    }));
+
+    await this.sock.sendMessage(jid, {
+      text: body,
+      footer: footer || undefined,
+      buttons: buttonRows,
+      headerType: 1,
+    } as any);
+  }
+
+  /**
+   * Send a list/menu message (up to 10 items per section).
+   */
+  async sendListMessage(
+    jid: string,
+    body: string,
+    buttonText: string,
+    sections: { title: string; rows: { id: string; title: string; description?: string }[] }[],
+    footer?: string,
+    title?: string,
+  ): Promise<void> {
+    if (!this.sock || !this.isReady()) return;
+
+    await this.sock.sendMessage(jid, {
+      text: body,
+      footer: footer || undefined,
+      title: title || undefined,
+      buttonText,
+      sections,
+    } as any);
+  }
 }
+
+

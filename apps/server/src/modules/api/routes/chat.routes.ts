@@ -27,6 +27,14 @@ router.get('/', validate(chatListQuerySchema, 'query'), asyncHandler(async (req:
     ];
   }
 
+  // Filter by connected bot number — only show chats for the current device
+  const { getWhatsAppClient } = await import('../../../infra/service-registry.js');
+  const waClient = getWhatsAppClient();
+  const botAccount = waClient?.getAccountInfo();
+  if (botAccount?.phoneNumber) {
+    where.botNumber = botAccount.phoneNumber;
+  }
+
   const [chats, total] = await Promise.all([
     prisma.chat.findMany({
       where,
@@ -184,8 +192,8 @@ router.post('/:id/messages', validate(sendMessageSchema), asyncHandler(async (re
 router.delete('/:id/context', asyncHandler(async (req: Request, res: Response) => {
   const id = paramId(req);
 
-  // Clear summary
-  await prisma.chat.update({ where: { id }, data: { conversationSummary: null } });
+  // Clear summary and conversation mode
+  await prisma.chat.update({ where: { id }, data: { conversationSummary: null, conversationMode: null } });
 
   // Insert a context-reset marker — pipeline will only load messages after this
   await prisma.message.create({
@@ -199,6 +207,15 @@ router.delete('/:id/context', asyncHandler(async (req: Request, res: Response) =
   await prisma.auditLog.create({
     data: { chatId: id, action: 'CONTEXT_CLEARED', performedBy: 'admin' },
   });
+
+  // Clear any active booking flow state in Redis
+  try {
+    const { getRedis } = await import('../../../infra/service-registry.js');
+    const redis = getRedis();
+    if (redis) {
+      await redis.del(`booking:conv:${id}`);
+    }
+  } catch { /* non-critical */ }
 
   res.json({ success: true, message: 'Context cleared' });
 }));

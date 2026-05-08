@@ -1,13 +1,18 @@
 import { AIService, PromptComposer, ResponseSanitizer } from "@repo/ai";
 import { ChatStatus, prisma, SenderType } from "@repo/database";
-import type { ConversationMessage, StepTiming } from "@repo/shared";
-import { ESCALATION_INTENTS } from "@repo/shared";
+import type { ConversationMessage, IntentClass, StepTiming } from "@repo/shared";
+import { ESCALATION_INTENTS, MAX_CONTEXT_MESSAGES, ESCALATION_CONTEXT_MESSAGES, AI_SKIP_REASONS } from "@repo/shared";
 import { calculateTypingDelay, sleep } from "../../infra/delay.js";
 import { createCorrelationLogger } from "../../infra/logger.js";
 import { ChatMutex } from "../../infra/mutex.js";
 import type { SSEManager } from "../api/sse/event-emitter.js";
 import { KnowledgeRetriever } from "../knowledge/retriever.js";
 import type { WhatsAppClient } from "../whatsapp/client.js";
+import { IntentClassifier } from "./intent-classifier.js";
+import { StaticResponder } from "./static-responder.js";
+import { ResponseCache } from "./response-cache.js";
+import { handleBookingMessage } from "../booking/ai-booking-handler.js";
+import type Redis from 'ioredis';
 
 interface PipelineDeps {
   aiService: AIService;
@@ -18,12 +23,18 @@ interface PipelineDeps {
   getWhatsAppClient: () => WhatsAppClient;
   sseManager: SSEManager;
   cooldowns: Map<string, number>;
+  intentClassifier: IntentClassifier;
+  staticResponder: StaticResponder;
+  responseCache: ResponseCache;
+  redis: Redis;
 }
 
 // Maximum age for cooldown entries before cleanup (1 hour)
 const COOLDOWN_MAX_AGE_MS = 3600000;
-// Summarize after this many messages
-const SUMMARIZE_AFTER_MESSAGES = 30;
+// Smart summarization: trigger when token estimate exceeds this
+const SUMMARY_TOKEN_THRESHOLD = 1500;
+// Minimum messages before first summary
+const MIN_MESSAGES_FOR_SUMMARY = 15;
 
 /**
  * Sequential AI pipeline that processes incoming messages through
@@ -85,6 +96,7 @@ export function createPipeline(deps: PipelineDeps) {
       }
 
       // Budget check (requires async DB query — separate from sync gate checks)
+      let budgetExhausted = false;
       if (settings.dailyTokenBudget > 0) {
         const today = new Date();
         today.setHours(0, 0, 0, 0);
@@ -92,8 +104,8 @@ export function createPipeline(deps: PipelineDeps) {
           where: { date: today },
         });
         if (usage && usage.totalTokens >= settings.dailyTokenBudget) {
-          log.info({ chatId }, "Pipeline halted: budget exceeded");
-          return;
+          budgetExhausted = true;
+          log.info({ chatId }, "Budget exceeded — entering degraded mode (static/cache only)");
         }
       }
 
@@ -109,8 +121,185 @@ export function createPipeline(deps: PipelineDeps) {
       const effectiveLang = detectedLang || chat.language || undefined;
       timings.push({ step: "language-detect", durationMs: Date.now() - t });
 
+      // ===== STEP 4.5: Intent Classification (PRE-GENERATION) =====
+      t = Date.now();
+      const intentResult = deps.intentClassifier.classify(text);
+      const detectedIntent = intentResult.intent;
+      const conversationMode = deps.intentClassifier.inferConversationMode(detectedIntent);
+
+      // Update conversation mode if changed
+      if (conversationMode && chat.conversationMode !== conversationMode) {
+        await prisma.chat.update({
+          where: { id: chatId },
+          data: { conversationMode },
+        });
+      }
+      timings.push({ step: "intent-classify", durationMs: Date.now() - t });
+
+      // ===== STEP 4.6: Spam Bypass =====
+      if (detectedIntent === 'spam') {
+        log.info({ chatId }, "Spam detected — skipping AI");
+        await logAiSkip(chatId, detectedIntent, AI_SKIP_REASONS.SPAM, pipelineStart, timings);
+        return;
+      }
+
+      // ===== STEP 4.65: Booking Intent Intercept =====
+      // Route booking intents to the deterministic booking handler instead of AI
+      // Check if there's an active booking flow in Redis
+      const hasActiveBookingState = deps.redis ? await deps.redis.exists(`booking:conv:${chatId}`) : false;
+      if (detectedIntent === 'booking' || hasActiveBookingState) {
+        t = Date.now();
+
+        // Check if AI booking is enabled
+        const bookingSettings = await prisma.bookingSettings.findUnique({ where: { id: 'default' } });
+        const aiBookingEnabled = bookingSettings?.aiBookingEnabled ?? true;
+
+        if (aiBookingEnabled) {
+          try {
+            const bookingResponse = await handleBookingMessage(
+              chatId,
+              chat.phoneNumber,
+              text,
+              chat.customerName,
+              deps.redis,
+            );
+
+            timings.push({ step: "booking-handler", durationMs: Date.now() - t });
+
+            // null = booking state cleared, fall through to normal AI
+            if (!bookingResponse) {
+              log.info({ chatId }, "Booking state cleared — falling through to AI");
+            } else {
+
+            // Render BookingResponse as formatted text
+            // (Baileys doesn't support interactive buttons/lists on regular WhatsApp)
+            const waClient = deps.getWhatsAppClient();
+            const sock = waClient.getSocket();
+            const jid = chat.remoteJid || `${chat.phoneNumber}@s.whatsapp.net`;
+            let textForDb: string;
+
+            if (bookingResponse.type === 'buttons') {
+              const btnList = bookingResponse.buttons.map((b, i) => `*${i + 1}.* ${b.text}`).join('\n');
+              textForDb = `${bookingResponse.body}\n\n${btnList}${bookingResponse.footer ? '\n\n_' + bookingResponse.footer + '_' : ''}`;
+            } else if (bookingResponse.type === 'list') {
+              const rows = bookingResponse.sections.flatMap(s => s.rows);
+              const slotList = rows.map((r, i) => `*${i + 1}.* ${r.title}`).join('\n');
+              textForDb = `${bookingResponse.body}\n\n${slotList}${bookingResponse.footer ? '\n\n_' + bookingResponse.footer + '_' : ''}`;
+            } else {
+              textForDb = bookingResponse.text;
+            }
+
+            if (sock && waClient.isReady()) {
+              await sock.sendPresenceUpdate("composing", jid);
+              await sleep(1000);
+              await sock.sendPresenceUpdate("available", jid);
+              await sock.sendMessage(jid, { text: textForDb });
+            }
+
+            // Store in DB
+            await prisma.message.create({
+              data: { chatId, senderType: SenderType.AI, content: textForDb },
+            });
+            await prisma.chat.update({
+              where: { id: chatId },
+              data: { lastMessage: textForDb.slice(0, 200), lastMessageAt: new Date(), lastActivityAt: new Date(), unreadCount: 0 },
+            });
+
+            await logAiSkip(chatId, detectedIntent, 'booking_handler', pipelineStart, timings);
+
+            deps.cooldowns.set(chatId, Date.now());
+            cleanupCooldowns(deps.cooldowns);
+
+            deps.sseManager.broadcast("message:new", {
+              chatId, senderType: "AI", content: textForDb,
+              confidence: 1.0, intent: 'booking',
+            });
+
+            log.info({ chatId, totalMs: Date.now() - pipelineStart }, "Pipeline complete (booking)");
+            return;
+            } // end else (bookingResponse not null)
+          } catch (bookingErr: any) {
+            log.warn({ chatId, error: bookingErr.message }, "Booking handler failed — falling through to AI");
+          }
+        }
+      }
+
+      // ===== STEP 4.7: Static Response Check =====
+      t = Date.now();
+      const staticResponse = await deps.staticResponder.tryRespond(
+        intentResult,
+        text,
+        effectiveLang || null,
+      );
+      timings.push({ step: "static-check", durationMs: Date.now() - t });
+
+      if (staticResponse) {
+        log.info({ chatId, intent: detectedIntent, source: staticResponse.source }, "Static response");
+
+        // Deliver static response
+        await deliverAndStore(
+          chatId, chat, staticResponse.content, deps, settings, log,
+        );
+        await logAiSkip(chatId, detectedIntent, AI_SKIP_REASONS.STATIC, pipelineStart, timings);
+
+        deps.cooldowns.set(chatId, Date.now());
+        cleanupCooldowns(deps.cooldowns);
+
+        deps.sseManager.broadcast("message:new", {
+          chatId, senderType: "AI", content: staticResponse.content,
+          confidence: 1.0, intent: detectedIntent,
+        });
+
+        log.info({ chatId, totalMs: Date.now() - pipelineStart, intent: detectedIntent }, "Pipeline complete (static)");
+        return;
+      }
+
+      // ===== STEP 4.8: Cache Check =====
+      t = Date.now();
+      const cachedResponse = await deps.responseCache.get(
+        detectedIntent as IntentClass,
+        intentResult.keywords,
+        effectiveLang || null,
+      );
+      timings.push({ step: "cache-check", durationMs: Date.now() - t });
+
+      if (cachedResponse) {
+        log.info({ chatId, intent: detectedIntent }, "Cache hit");
+
+        await deliverAndStore(chatId, chat, cachedResponse, deps, settings, log);
+        await logAiSkip(chatId, detectedIntent, AI_SKIP_REASONS.CACHE_HIT, pipelineStart, timings);
+
+        deps.cooldowns.set(chatId, Date.now());
+        cleanupCooldowns(deps.cooldowns);
+
+        deps.sseManager.broadcast("message:new", {
+          chatId, senderType: "AI", content: cachedResponse,
+          confidence: 1.0, intent: detectedIntent,
+        });
+
+        log.info({ chatId, totalMs: Date.now() - pipelineStart, intent: detectedIntent }, "Pipeline complete (cache)");
+        return;
+      }
+
+      // ===== STEP 4.9: Budget gate (after static/cache fallbacks) =====
+      if (budgetExhausted) {
+        log.info({ chatId }, "Pipeline halted: budget exceeded and no static/cache match");
+        const fallback = await prisma.fallbackTemplate.findUnique({ where: { scenario: 'budget_exceeded' } });
+        if (fallback?.enabled) {
+          await deliverAndStore(chatId, chat, fallback.message, deps, settings, log);
+        }
+        await logAiSkip(chatId, detectedIntent, AI_SKIP_REASONS.QUOTA_EXHAUSTED, pipelineStart, timings);
+        return;
+      }
+
       // ===== STEP 5: Build Conversation Context =====
       t = Date.now();
+
+      // Dynamic context window — escalations/support get more history
+      const needsExpanded = deps.intentClassifier.needsExpandedContext(detectedIntent as IntentClass);
+      const contextLimit = needsExpanded
+        ? Math.min(settings.maxContextMessages || ESCALATION_CONTEXT_MESSAGES, ESCALATION_CONTEXT_MESSAGES)
+        : Math.min(settings.maxContextMessages || MAX_CONTEXT_MESSAGES, MAX_CONTEXT_MESSAGES);
 
       // Check for context-clear marker — only load messages after it
       const contextClearMarker = await prisma.message.findFirst({
@@ -125,7 +314,7 @@ export function createPipeline(deps: PipelineDeps) {
           ...(contextClearMarker ? { createdAt: { gt: contextClearMarker.createdAt } } : {}),
         },
         orderBy: { createdAt: "desc" },
-        take: settings.maxContextMessages || 20,
+        take: contextLimit,
       });
 
       // Filter out SYSTEM messages and map roles correctly
@@ -213,9 +402,8 @@ export function createPipeline(deps: PipelineDeps) {
         });
       }
 
-      // ===== STEP 8: Intent Detection + Escalation Check =====
+      // ===== STEP 8: Escalation Check (intent already classified pre-generation) =====
       t = Date.now();
-      const detectedIntent = detectIntent(text, aiResponse.content);
       const isEscalation = ESCALATION_INTENTS.includes(detectedIntent as any);
 
       if (isEscalation && aiResponse.finishReason !== "ERROR") {
@@ -230,7 +418,7 @@ export function createPipeline(deps: PipelineDeps) {
         });
       }
 
-      // ===== STEP 9: Confidence Check =====
+      // ===== STEP 9: Low-Confidence Handoff =====
       const confidenceThreshold = settings.aiConfidenceThreshold || 0.7;
       if (
         aiResponse.confidence < confidenceThreshold &&
@@ -238,10 +426,32 @@ export function createPipeline(deps: PipelineDeps) {
       ) {
         log.info(
           { chatId, confidence: aiResponse.confidence, intent: detectedIntent },
-          "Low confidence response",
+          "Low confidence — sending safe fallback and escalating",
         );
+
+        // Send safe acknowledgment instead of silent handoff
+        const lowConfFallback = await prisma.fallbackTemplate.findUnique({
+          where: { scenario: 'low_confidence' },
+        });
+        const safeMessage = lowConfFallback?.enabled
+          ? lowConfFallback.message
+          : "Let me connect you with our team for better assistance.";
+
+        await deliverAndStore(chatId, chat, safeMessage, deps, settings, log);
+
+        // Log the skip
+        await logAiSkip(chatId, detectedIntent, AI_SKIP_REASONS.LOW_CONFIDENCE, pipelineStart, timings);
+
+        // Trigger escalation
+        deps.sseManager.broadcast("chat:escalation", {
+          chatId, intent: detectedIntent, userMessage: text,
+          reason: "low_confidence",
+        });
+
+        timings.push({ step: "low-confidence-handoff", durationMs: Date.now() - t });
+        return;
       }
-      timings.push({ step: "intent-confidence", durationMs: Date.now() - t });
+      timings.push({ step: "confidence-check", durationMs: Date.now() - t });
 
       // ===== STEP 10: Sanitize Response =====
       t = Date.now();
@@ -253,33 +463,23 @@ export function createPipeline(deps: PipelineDeps) {
         return;
       }
 
+      // ===== STEP 10.5: Cache Store (for cacheable intents) =====
+      deps.responseCache.set(
+        detectedIntent as IntentClass,
+        intentResult.keywords,
+        effectiveLang || null,
+        sanitized,
+      ).catch(() => { /* non-critical */ });
+
       // ===== STEP 11: Deliver (typing delay + send) =====
       t = Date.now();
-      const waClient = deps.getWhatsAppClient();
-      const sock = waClient.getSocket();
-      if (sock && waClient.isReady()) {
-        const jid = chat.remoteJid || `${chat.phoneNumber}@s.whatsapp.net`;
-
-        const delayMs = calculateTypingDelay(sanitized, {
-          minMs: settings.typingDelayMin || 1500,
-          maxMs: settings.typingDelayMax || 5000,
-          varianceMs: settings.typingDelayVariance || 500,
-        });
-
-        await sock.sendPresenceUpdate("composing", jid);
-        await sleep(delayMs);
-        await sock.sendPresenceUpdate("available", jid);
-
-        await sock.sendMessage(jid, { text: sanitized });
-        log.info(
-          { chatId, delayMs, responseLength: sanitized.length },
-          "Message sent",
-        );
-      }
+      await sendWhatsAppMessage(chatId, chat, sanitized, deps, settings, log);
       timings.push({ step: "deliver", durationMs: Date.now() - t });
 
       // ===== STEP 12: Store + Log =====
       t = Date.now();
+      const contextMsgCount = contextMessages.length;
+      const hasSummary = !!chat.conversationSummary;
 
       // Store AI message
       await prisma.message.create({
@@ -303,7 +503,7 @@ export function createPipeline(deps: PipelineDeps) {
         },
       });
 
-      // AI log with pipeline timings
+      // AI log with enhanced tracking fields
       await prisma.aiLog.create({
         data: {
           chatId,
@@ -315,6 +515,10 @@ export function createPipeline(deps: PipelineDeps) {
           confidence: aiResponse.confidence,
           intentClass: detectedIntent,
           success: aiResponse.finishReason !== "ERROR",
+          cacheHit: false,
+          staticResponse: false,
+          contextMessages: contextMsgCount,
+          summaryUsed: hasSummary,
           pipelineTimings: timings as any,
         },
       });
@@ -343,16 +547,25 @@ export function createPipeline(deps: PipelineDeps) {
 
       timings.push({ step: "store-log", durationMs: Date.now() - t });
 
-      // ===== STEP 13: Conversation Summarization (async, non-blocking) =====
+      // ===== STEP 13: Smart Summarization (async, non-blocking) =====
       const totalMessages = recentMessages.length + 1;
-      if (
-        totalMessages >= SUMMARIZE_AFTER_MESSAGES &&
-        !chat.conversationSummary
-      ) {
+      const tokenEstimate = contextMessages.reduce((sum, m) => sum + Math.ceil(m.content.length / 4), 0);
+      const timeSinceLastSummary = chat.lastSummarizedAt
+        ? Date.now() - new Date(chat.lastSummarizedAt).getTime()
+        : Infinity;
+      const longInactivity = timeSinceLastSummary > 4 * 60 * 60 * 1000; // 4 hours
+
+      const shouldSummarize =
+        (totalMessages >= MIN_MESSAGES_FOR_SUMMARY && !chat.conversationSummary) ||
+        (tokenEstimate > SUMMARY_TOKEN_THRESHOLD && totalMessages > chat.summaryMessageCount + 10) ||
+        (longInactivity && totalMessages > chat.summaryMessageCount + 5);
+
+      if (shouldSummarize) {
         triggerSummarization(
           chatId,
           deps.aiService,
           settings.aiModel || "gemini-2.5-flash",
+          totalMessages,
         ).catch((err) => {
           log.warn(
             { chatId, error: err instanceof Error ? err.message : String(err) },
@@ -375,6 +588,8 @@ export function createPipeline(deps: PipelineDeps) {
           chatId,
           totalMs: Date.now() - pipelineStart,
           intent: detectedIntent,
+          contextSize: contextMsgCount,
+          summaryUsed: hasSummary,
           steps: timings,
         },
         "Pipeline complete",
@@ -476,68 +691,97 @@ function isInQuietHours(start: string, end: string, timezone: string): boolean {
 }
 
 /**
- * Lightweight keyword-based intent detection.
- * Runs on both user message and AI response to catch escalation triggers.
+ * Send a message via WhatsApp with typing delay (no DB storage).
+ * Used by all paths; DB storage is handled separately per path.
  */
-function detectIntent(userMessage: string, aiResponse: string): string {
-  const text = userMessage.toLowerCase();
+async function sendWhatsAppMessage(
+  chatId: string,
+  chat: { remoteJid: string | null; phoneNumber: string },
+  content: string,
+  deps: PipelineDeps,
+  settings: { typingDelayMin: number; typingDelayMax: number; typingDelayVariance: number },
+  log: any,
+): Promise<void> {
+  const waClient = deps.getWhatsAppClient();
+  const sock = waClient.getSocket();
+  if (sock && waClient.isReady()) {
+    const jid = chat.remoteJid || `${chat.phoneNumber}@s.whatsapp.net`;
 
-  // Escalation / human support
-  const escalationPatterns = [
-    /\b(talk|speak|connect)\b.*(human|person|agent|someone|team|manager)/,
-    /\b(customer\s*(care|service|support))\b/,
-    /\b(real\s*person|not\s*a?\s*bot)\b/,
-    /\b(insaan|vyakti|kisi\s*se\s*baat)\b/,
-  ];
-  if (escalationPatterns.some((p) => p.test(text))) return "human_support";
+    const delayMs = calculateTypingDelay(content, {
+      minMs: settings.typingDelayMin || 1500,
+      maxMs: settings.typingDelayMax || 5000,
+      varianceMs: settings.typingDelayVariance || 500,
+    });
 
-  // Complaint
-  const complaintPatterns = [
-    /\b(complaint|complain|worst|terrible|horrible|pathetic|disgusting)\b/,
-    /\b(very\s*(bad|poor|disappointing)|not\s*happy|waste\s*of)\b/,
-    /\b(shikayat|bura|ghatiya|bekar)\b/,
-  ];
-  if (complaintPatterns.some((p) => p.test(text))) return "complaint";
+    await sock.sendPresenceUpdate("composing", jid);
+    await sleep(delayMs);
+    await sock.sendPresenceUpdate("available", jid);
 
-  // Refund
-  const refundPatterns = [
-    /\b(refund|money\s*back|cancel\s*(my|the)?\s*(plan|subscription|membership)|charg(e|ed)\s*wrong)\b/,
-    /\b(paisa\s*wapas|vapas|cancel)\b/,
-  ];
-  if (refundPatterns.some((p) => p.test(text))) return "refund";
+    await sock.sendMessage(jid, { text: content });
+    log.info(
+      { chatId, delayMs, responseLength: content.length },
+      "Message sent",
+    );
+  }
+}
 
-  // Pricing
-  if (
-    /\b(price|cost|fee|charge|kitna|paisa|rupee|subscription|plan)\b/.test(text)
-  )
-    return "pricing";
+/**
+ * Deliver a response + store in DB.
+ * Used by static/cache paths where there's no separate store step.
+ */
+async function deliverAndStore(
+  chatId: string,
+  chat: { remoteJid: string | null; phoneNumber: string },
+  content: string,
+  deps: PipelineDeps,
+  settings: { typingDelayMin: number; typingDelayMax: number; typingDelayVariance: number },
+  log: any,
+): Promise<void> {
+  await sendWhatsAppMessage(chatId, chat, content, deps, settings, log);
 
-  // Booking / scheduling
-  if (
-    /\b(book|join|register|enroll|slot|batch|schedule|timing|samay)\b/.test(
-      text,
-    )
-  )
-    return "booking";
+  // Store AI message
+  await prisma.message.create({
+    data: { chatId, senderType: SenderType.AI, content },
+  });
 
-  // Greeting
-  if (
-    /^(hi|hello|hey|namaste|namaskar|good\s*(morning|evening|afternoon))\b/i.test(
-      text,
-    ) &&
-    text.split(/\s+/).length <= 4
-  )
-    return "greeting";
+  // Update chat
+  await prisma.chat.update({
+    where: { id: chatId },
+    data: {
+      lastMessage: content,
+      lastMessageAt: new Date(),
+      lastActivityAt: new Date(),
+    },
+  });
+}
 
-  // FAQ
-  if (
-    /\b(what|who|how|where|when|why|tell\s*me|kya|kaun|kaise|kahan)\b/.test(
-      text,
-    )
-  )
-    return "faq";
-
-  return "general";
+/**
+ * Log when AI generation was skipped (static, cache, spam, low confidence, etc.)
+ */
+async function logAiSkip(
+  chatId: string,
+  intent: string,
+  skipReason: string,
+  pipelineStart: number,
+  timings: StepTiming[],
+): Promise<void> {
+  await prisma.aiLog.create({
+    data: {
+      chatId,
+      responseTime: Date.now() - pipelineStart,
+      promptTokens: 0,
+      completionTokens: 0,
+      model: 'none',
+      provider: skipReason === AI_SKIP_REASONS.STATIC ? 'static' : skipReason === AI_SKIP_REASONS.CACHE_HIT ? 'cache' : 'skipped',
+      confidence: skipReason === AI_SKIP_REASONS.SPAM ? 0 : 1.0,
+      intentClass: intent,
+      success: true,
+      staticResponse: skipReason === AI_SKIP_REASONS.STATIC,
+      cacheHit: skipReason === AI_SKIP_REASONS.CACHE_HIT,
+      skipReason,
+      pipelineTimings: timings as any,
+    },
+  });
 }
 
 /**
@@ -561,106 +805,23 @@ function detectLanguage(text: string): string | null {
 
   // Check for Hinglish — Hindi words written in Latin script
   const hinglishWords = new Set([
-    "hai",
-    "hain",
-    "ho",
-    "hoga",
-    "hogi",
-    "tha",
-    "thi",
-    "the",
-    "kya",
-    "kaise",
-    "kab",
-    "kahan",
-    "kaun",
-    "kitna",
-    "kitne",
-    "kitni",
-    "mein",
-    "mujhe",
-    "mera",
-    "meri",
-    "mere",
-    "aap",
-    "aapka",
-    "aapke",
-    "aapki",
-    "tum",
-    "tumhara",
-    "yeh",
-    "woh",
-    "ye",
-    "wo",
-    "isko",
-    "usko",
-    "ka",
-    "ke",
-    "ki",
-    "ko",
-    "se",
-    "par",
-    "pe",
-    "ne",
-    "aur",
-    "ya",
-    "lekin",
-    "agar",
-    "toh",
-    "bhi",
-    "sirf",
-    "hum",
-    "humara",
-    "unka",
-    "unke",
-    "unki",
-    "nahi",
-    "nahin",
-    "mat",
-    "naa",
-    "karo",
-    "kare",
-    "karenge",
-    "karega",
-    "karegi",
-    "karna",
-    "batao",
-    "bataiye",
-    "bataye",
-    "bhejo",
-    "bhejiye",
-    "bhejdo",
-    "chahiye",
-    "chahte",
-    "chahti",
-    "chahunga",
-    "accha",
-    "achha",
-    "theek",
-    "thik",
-    "sahi",
-    "namaste",
-    "namaskar",
-    "dhanyavaad",
-    "shukriya",
-    "ji",
-    "jee",
-    "haan",
-    "zaroor",
-    "bilkul",
-    "paisa",
-    "rupee",
-    "rupaye",
-    "samay",
-    "din",
-    "raat",
-    "subah",
-    "shaam",
-    "yoga",
-    "pranayam",
-    "dhyan",
-    "asan",
-    "asana",
+    "hai", "hain", "ho", "hoga", "hogi", "tha", "thi", "the",
+    "kya", "kaise", "kab", "kahan", "kaun", "kitna", "kitne", "kitni",
+    "mein", "mujhe", "mera", "meri", "mere",
+    "aap", "aapka", "aapke", "aapki", "tum", "tumhara",
+    "yeh", "woh", "ye", "wo", "isko", "usko",
+    "ka", "ke", "ki", "ko", "se", "par", "pe", "ne",
+    "aur", "ya", "lekin", "agar", "toh", "bhi", "sirf",
+    "hum", "humara", "unka", "unke", "unki",
+    "nahi", "nahin", "mat", "naa",
+    "karo", "kare", "karenge", "karega", "karegi", "karna",
+    "batao", "bataiye", "bataye", "bhejo", "bhejiye", "bhejdo",
+    "chahiye", "chahte", "chahti", "chahunga",
+    "accha", "achha", "theek", "thik", "sahi",
+    "namaste", "namaskar", "dhanyavaad", "shukriya",
+    "ji", "jee", "haan", "zaroor", "bilkul",
+    "paisa", "rupee", "rupaye", "samay", "din", "raat", "subah", "shaam",
+    "yoga", "pranayam", "dhyan", "asan", "asana",
   ]);
 
   const words = cleaned
@@ -696,13 +857,14 @@ function cleanupCooldowns(cooldowns: Map<string, number>): void {
 }
 
 /**
- * Trigger conversation summarization in the background.
- * Uses the AI to create a brief summary of the conversation history.
+ * Trigger structured conversation summarization in the background.
+ * Uses structured fact preservation instead of freeform summaries.
  */
 async function triggerSummarization(
   chatId: string,
   aiService: AIService,
   model: string,
+  messageCount: number,
 ): Promise<void> {
   const messages = await prisma.message.findMany({
     where: { chatId, senderType: { not: SenderType.SYSTEM } },
@@ -711,7 +873,7 @@ async function triggerSummarization(
     select: { senderType: true, content: true },
   });
 
-  if (messages.length < 20) return;
+  if (messages.length < 10) return;
 
   const transcript = messages
     .map(
@@ -722,17 +884,29 @@ async function triggerSummarization(
 
   const response = await aiService.generate({
     messages: [{ role: "user", content: transcript }],
-    systemPrompt:
-      "Summarize this conversation in 2-3 sentences. Focus on: what the customer wants, what was discussed, any pending questions or actions. Be factual and concise. Output ONLY the summary.",
+    systemPrompt: [
+      'Summarize this conversation as structured facts. Output ONLY:',
+      '- Issue: [main customer issue/question]',
+      '- Status: [resolved/pending/escalated]',
+      '- Details: [key booking/pricing/service details discussed]',
+      '- Preferences: [any stated customer preferences]',
+      '- Action: [any pending actions or follow-ups]',
+      'Be concise. Skip empty fields.',
+    ].join('\n'),
     model,
     timeoutMs: 15000,
-    maxOutputLength: 200,
+    maxOutputLength: 250,
   });
 
   if (response.finishReason !== "ERROR" && response.content) {
     await prisma.chat.update({
       where: { id: chatId },
-      data: { conversationSummary: response.content.trim() },
+      data: {
+        conversationSummary: response.content.trim(),
+        lastSummarizedAt: new Date(),
+        summaryMessageCount: messageCount,
+      },
     });
   }
 }
+

@@ -13,6 +13,9 @@ import { MessageDeduplicator } from './modules/whatsapp/deduplicator.js';
 import { MessageBatcher } from './modules/whatsapp/message-batcher.js';
 import { createMessageHandler } from './modules/whatsapp/handlers.js';
 import { createPipeline } from './modules/ai/pipeline.js';
+import { IntentClassifier } from './modules/ai/intent-classifier.js';
+import { StaticResponder } from './modules/ai/static-responder.js';
+import { ResponseCache } from './modules/ai/response-cache.js';
 import { KnowledgeRetriever } from './modules/knowledge/retriever.js';
 import { SSEManager } from './modules/api/sse/event-emitter.js';
 import { setConnectionStatus } from './modules/api/routes/health.routes.js';
@@ -28,6 +31,7 @@ import healthRoutes from './modules/api/routes/health.routes.js';
 import knowledgeRoutes from './modules/api/routes/knowledge.routes.js';
 import auditRoutes from './modules/api/routes/audit.routes.js';
 import featureFlagRoutes from './modules/api/routes/feature-flags.routes.js';
+import bookingRoutes from './modules/api/routes/booking.routes.js';
 
 const log = createModuleLogger('main');
 const PORT = parseInt(process.env.SERVER_PORT || '3001', 10);
@@ -64,15 +68,25 @@ async function main() {
 
   // ===== Initialize Services =====
 
-  const geminiApiKey = process.env.GEMINI_API_KEY;
-  if (!geminiApiKey) {
+  // Load all available Gemini API keys for rotation
+  const geminiApiKeys: string[] = [];
+  const primaryKey = process.env.GEMINI_API_KEY;
+  if (!primaryKey) {
     log.fatal('GEMINI_API_KEY not set in environment');
     process.exit(1);
   }
+  geminiApiKeys.push(primaryKey);
+
+  // Load additional keys (GEMINI_API_KEY2 through GEMINI_API_KEY10)
+  for (let i = 2; i <= 10; i++) {
+    const key = process.env[`GEMINI_API_KEY${i}`];
+    if (key) geminiApiKeys.push(key);
+  }
+  log.info({ keyCount: geminiApiKeys.length }, `Loaded ${geminiApiKeys.length} Gemini API keys for rotation`);
 
   const sseManager = new SSEManager();
 
-  const geminiProvider = new GeminiProvider(geminiApiKey);
+  const geminiProvider = new GeminiProvider(geminiApiKeys, 60 * 60 * 1000); // 1hr cooldown
   const circuitBreaker = new CircuitBreakerProvider(geminiProvider, {
     threshold: 5,
     resetMs: 60000,
@@ -105,10 +119,18 @@ async function main() {
   const dbSettings = await prisma.settings.findUnique({ where: { id: 'default' } });
   const batcher = new MessageBatcher(dbSettings?.batchWindowMs || 4000);
 
-  // ===== Resolve Circular Dependencies with Lazy Refs =====
-  // The WhatsApp client needs the message handler, which needs the pipeline,
-  // which needs the WhatsApp client. We break this with a mutable ref object.
+  // Optimization modules
+  const intentClassifier = new IntentClassifier();
+  const staticResponder = new StaticResponder();
+  const responseCache = new ResponseCache(redis, dbSettings?.responseCacheTtlMs || 3600000);
 
+  // Register cache and provider for cross-module access (dashboard routes need them)
+  const { setResponseCache, setGeminiProvider, setWhatsAppClient, setRedis } = await import('./infra/service-registry.js');
+  setResponseCache(responseCache);
+  setGeminiProvider(geminiProvider);
+  setRedis(redis);
+
+  // ===== Resolve Circular Dependencies with Lazy Refs =====
   const refs = {
     whatsappClient: null as WhatsAppClient | null,
   };
@@ -122,6 +144,10 @@ async function main() {
     getWhatsAppClient: () => refs.whatsappClient!,
     sseManager,
     cooldowns,
+    intentClassifier,
+    staticResponder,
+    responseCache,
+    redis,
   });
 
   const messageHandler = createMessageHandler({
@@ -148,6 +174,7 @@ async function main() {
 
   // Wire up the lazy ref
   refs.whatsappClient = whatsappClient;
+  setWhatsAppClient(whatsappClient);
 
   // ===== Initialize Express =====
   const app = express();
@@ -172,6 +199,7 @@ async function main() {
   app.use('/api/knowledge', knowledgeRoutes);
   app.use('/api/audit-logs', auditRoutes);
   app.use('/api/feature-flags', featureFlagRoutes);
+  app.use('/api/booking', bookingRoutes);
 
   // Emergency controls
   app.post('/api/emergency/pause', authMiddleware, async (_req, res) => {
@@ -264,6 +292,32 @@ async function main() {
     }
   });
 
+  app.post('/api/whatsapp/logout', authMiddleware, async (req, res) => {
+    try {
+      const clearData = req.body?.clearData === true;
+
+      if (clearData) {
+        log.info('Clearing all chat data before logout...');
+        // Delete in correct order (foreign key constraints)
+        await prisma.aiLog.deleteMany({});
+        await prisma.auditLog.deleteMany({});
+        await prisma.message.deleteMany({});
+        await prisma.chat.deleteMany({});
+        await prisma.tokenUsage.deleteMany({});
+        log.info('All chat data cleared');
+      }
+
+      await whatsappClient.logout();
+      res.json({ success: true, message: clearData 
+        ? 'Logged out and all data cleared. Click Reconnect to scan a new QR code.'
+        : 'Logged out — session cleared. Click Reconnect to scan a new QR code.' 
+      });
+    } catch (err) {
+      log.error({ error: err instanceof Error ? err.message : String(err) }, 'Logout failed');
+      res.status(500).json({ success: false, error: 'Failed to logout' });
+    }
+  });
+
   // Error handler (must be LAST)
   app.use(errorHandler);
 
@@ -310,13 +364,33 @@ async function main() {
     }
   }, 60 * 60 * 1000); // Every hour
 
+  // ===== Initialize Booking System =====
+  const { initBookingQueues, closeBookingQueues } = await import('./modules/booking/queues.js');
+  const { startReminderWorker, startCalendarSyncWorker } = await import('./modules/booking/reminder-worker.js');
+  const { scheduleUpcomingReminders } = await import('./modules/booking/reminder-scheduler.js');
+
+  initBookingQueues(redis);
+  const reminderWorker = startReminderWorker(redis);
+  const calendarSyncWorker = startCalendarSyncWorker(redis);
+  log.info('📅 Booking system initialized (queues + workers)');
+
+  // Rolling reminder scheduler — every 30 minutes
+  const reminderCronInterval = setInterval(async () => {
+    try {
+      await scheduleUpcomingReminders();
+    } catch (err) {
+      log.warn({ error: err instanceof Error ? err.message : String(err) }, 'Rolling reminder scheduling failed');
+    }
+  }, 30 * 60 * 1000);
+
   // ===== Graceful Shutdown =====
   initGracefulShutdown();
   onShutdown(async () => { log.info('Closing HTTP server...'); server.close(); });
   onShutdown(async () => { log.info('Disconnecting WhatsApp...'); await whatsappClient.disconnect(); });
   onShutdown(async () => { log.info('Cleaning up SSE...'); sseManager.cleanup(); });
   onShutdown(async () => { log.info('Cleaning up batcher...'); batcher.cleanup(); });
-  onShutdown(async () => { log.info('Stopping periodic tasks...'); clearInterval(staleResetInterval); });
+  onShutdown(async () => { log.info('Stopping periodic tasks...'); clearInterval(staleResetInterval); clearInterval(reminderCronInterval); });
+  onShutdown(async () => { log.info('Closing booking workers...'); await reminderWorker.close(); await calendarSyncWorker.close(); await closeBookingQueues(); });
   onShutdown(async () => { log.info('Closing Redis...'); redis.disconnect(); });
   onShutdown(async () => { log.info('Closing database...'); await prisma.$disconnect(); });
 

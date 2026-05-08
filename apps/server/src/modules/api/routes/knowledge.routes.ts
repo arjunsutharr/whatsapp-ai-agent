@@ -3,6 +3,7 @@ import { prisma } from '@repo/database';
 import { createKnowledgeSchema, updateKnowledgeSchema } from '@repo/shared';
 import { authMiddleware } from '../middleware/auth.js';
 import { validate, asyncHandler } from '../middleware/validate.js';
+import { getResponseCache } from '../../../infra/service-registry.js';
 
 const router = Router();
 router.use(authMiddleware);
@@ -85,6 +86,9 @@ router.post('/', validate(createKnowledgeSchema), asyncHandler(async (req: Reque
     },
   });
 
+  // Invalidate response cache — prevents stale FAQ responses
+  getResponseCache()?.invalidateAll().catch(() => {});
+
   res.status(201).json({ success: true, data: entry });
 }));
 
@@ -124,6 +128,9 @@ router.put('/:id', validate(updateKnowledgeSchema), asyncHandler(async (req: Req
     },
   });
 
+  // Invalidate response cache
+  getResponseCache()?.invalidateAll().catch(() => {});
+
   res.json({ success: true, data: entry });
 }));
 
@@ -146,6 +153,9 @@ router.delete('/:id', asyncHandler(async (req: Request, res: Response) => {
       performedBy: 'admin',
     },
   });
+
+  // Invalidate response cache
+  getResponseCache()?.invalidateAll().catch(() => {});
 
   res.json({ success: true, message: 'Deleted' });
 }));

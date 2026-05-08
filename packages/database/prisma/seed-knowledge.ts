@@ -92,6 +92,13 @@ const KNOWLEDGE_ENTRIES = [
     keywords: ['avani', 'female', 'teacher', 'music', 'vocalist', 'sadhguru'],
     priority: 7,
   },
+  {
+    category: 'teacher',
+    question: 'Who runs Spanda Wellness? Who is the owner/founder?',
+    answer: 'Spanda Wellness is founded and run by Virendra and Avani. Virendra is a certified Hatha Yoga teacher from Isha Foundation with 7+ years of experience, an Army background, and has trained over 15,000 students. Avani is a classical vocalist with 15+ years of experience, national scholarships, and is certified from Sadhguru Gurukulam. Together, they bring the authentic spirit of yoga and classical arts to Spanda Wellness 🙏',
+    keywords: ['owner', 'founder', 'runs', 'running', 'started', 'behind', 'created', 'established', 'chalata', 'kaun', 'malik', 'head', 'director', 'management', 'run'],
+    priority: 10,
+  },
 
   // ===== Pricing & Registration =====
   {

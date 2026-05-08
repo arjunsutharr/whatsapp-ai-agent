@@ -127,3 +127,60 @@ export const IGNORED_JIDS = [
   'status@broadcast',
   'broadcast',
 ] as const;
+
+// ============================================
+// AI Optimization Constants
+// ============================================
+
+// Context window — dynamic sizing
+export const MAX_CONTEXT_MESSAGES = 5;          // Default for normal conversations
+export const ESCALATION_CONTEXT_MESSAGES = 10;  // Expanded for escalations / active support
+
+// Multilingual static greeting responses (pre-authored, no AI needed)
+// Branded for Spanda Wellness — warm, engaging, journey-oriented
+export const GREETING_RESPONSES: Record<string, string[]> = {
+  en: [
+    'Hello! 🙏 Welcome to Spanda Wellness. I\'m Spanda Assistant, here to help you on your wellness journey. How may I assist you today?',
+    'Hi there! 👋 Welcome to Spanda Wellness. Whether it\'s yoga, meditation, or wellness guidance — I\'m here to help. What can I do for you?',
+    'Namaste! 🌿 Welcome to Spanda Wellness. I\'m your wellness assistant — feel free to ask about our classes, programs, or anything else. How can I help?',
+  ],
+  hi: [
+    'नमस्ते! 🙏 स्पंदा वेलनेस में आपका स्वागत है। मैं स्पंदा असिस्टेंट हूँ, आपकी वेलनेस यात्रा में मदद के लिए। बताइए, कैसे सहायता करें?',
+    'नमस्कार! 🌿 स्पंदा वेलनेस में आपका स्वागत है। योग, ध्यान, या किसी भी जानकारी के लिए पूछें — मैं यहाँ हूँ आपकी मदद के लिए!',
+    'हैलो! 👋 स्पंदा वेलनेस में आपका स्वागत है। कक्षाओं, कार्यक्रमों, या किसी भी सवाल के लिए बेझिझक पूछें। कैसे मदद कर सकते हैं?',
+  ],
+  'hi-Latn': [
+    'Namaste! 🙏 Spanda Wellness mein aapka swagat hai. Main Spanda Assistant hoon, aapki wellness journey mein madad ke liye. Kaise help kar sakti hoon?',
+    'Hello! 🌿 Spanda Wellness mein welcome hai. Yoga, meditation, ya koi bhi jaankari chahiye — bataiye, kaise madad karein?',
+    'Hi! 👋 Spanda Wellness mein aapka swagat hai. Classes, programs, ya kuch bhi poochna ho — main yahan hoon. Kaise help karein?',
+  ],
+};
+
+// Reasons why AI generation was skipped
+export const AI_SKIP_REASONS = {
+  STATIC: 'static',             // Answered by static responder (greeting/FAQ)
+  CACHE_HIT: 'cache',           // Answered from response cache
+  LOW_CONFIDENCE: 'low_confidence',
+  QUIET_HOURS: 'quiet_hours',
+  EMERGENCY_PAUSE: 'emergency',
+  QUOTA_EXHAUSTED: 'quota',
+  SPAM: 'spam',
+  RATE_LIMITED: 'rate_limited',
+} as const;
+
+// Conversation modes for prompt routing
+export const CONVERSATION_MODES = {
+  FAQ: 'faq',
+  BOOKING: 'booking',
+  SUPPORT: 'support',
+  ESCALATION: 'escalation',
+} as const;
+
+// Spam/garbage patterns — skip AI entirely
+export const SPAM_PATTERNS = [
+  /^(.)\1{4,}$/,                         // Repeated single character: "aaaaa"
+  /^[😀-🙏🌀-🗿🚀-🛿🤀-🧿]{3,}$/u,    // 3+ emojis only
+  /^[\s\u200B\u200C\u200D\uFEFF]+$/,    // Whitespace/zero-width only
+  /^[.!?,;:]{2,}$/,                      // Punctuation spam
+  /^(ha|lol|haha|hehe|ok|hmm|k){3,}$/i, // Repeated filler words
+] as const;

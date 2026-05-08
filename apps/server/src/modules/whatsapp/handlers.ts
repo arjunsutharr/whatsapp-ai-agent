@@ -35,7 +35,7 @@ export function createMessageHandler(deps: HandlerDependencies) {
     const msg = rawMsg as proto.IWebMessageInfo;
     const { logger: log, correlationId } = createCorrelationLogger('whatsapp:handler');
 
-    // 1. Validate message type
+    // 1. Validate message type (LID messages are filtered out by validator)
     const validated = validateMessage(msg);
     if (!validated) return;
 
@@ -72,7 +72,8 @@ export function createMessageHandler(deps: HandlerDependencies) {
     }
 
     // 5. Upsert chat and store incoming message
-    const chat = await upsertChat(validated);
+    const botAccount = deps.getWhatsAppClient().getAccountInfo();
+    const chat = await upsertChat(validated, botAccount?.phoneNumber);
     await storeMessage(chat.id, validated, SenderType.USER);
 
     // 6. Emit SSE event for dashboard
@@ -170,7 +171,7 @@ async function handleOutgoingHumanMessage(
   await storeMessage(chat.id, msg, SenderType.HUMAN);
 }
 
-async function upsertChat(msg: ValidatedMessage) {
+async function upsertChat(msg: ValidatedMessage, botNumber?: string) {
   return prisma.chat.upsert({
     where: { phoneNumber: msg.phoneNumber },
     update: {
@@ -179,14 +180,19 @@ async function upsertChat(msg: ValidatedMessage) {
       lastMessageAt: new Date(),
       lastActivityAt: new Date(),
       unreadCount: { increment: 1 },
+      ...(botNumber ? { botNumber } : {}),
+      // Update customer name if we get a push name and don't have one yet
+      ...(msg.pushName ? { customerName: msg.pushName } : {}),
     },
     create: {
       phoneNumber: msg.phoneNumber,
       remoteJid: msg.remoteJid,
+      customerName: msg.pushName,
       lastMessage: msg.text || `[${msg.messageType}]`,
       lastMessageAt: new Date(),
       lastActivityAt: new Date(),
       unreadCount: 1,
+      ...(botNumber ? { botNumber } : {}),
     },
   });
 }

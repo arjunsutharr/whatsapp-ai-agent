@@ -78,6 +78,9 @@ importers:
 
   apps/server:
     dependencies:
+      '@google/generative-ai':
+        specifier: ^0.24.0
+        version: 0.24.1
       '@repo/ai':
         specifier: workspace:*
         version: link:../../packages/ai
@@ -164,6 +167,9 @@ importers:
         specifier: workspace:*
         version: link:../shared
     devDependencies:
+      '@types/node':
+        specifier: ^20
+        version: 20.19.39
       typescript:
         specifier: ^5.8.0
         version: 5.9.3
@@ -174,6 +180,9 @@ importers:
         specifier: ^6.6.0
         version: 6.19.3(prisma@6.19.3(typescript@5.9.3))(typescript@5.9.3)
     devDependencies:
+      '@types/node':
+        specifier: ^20
+        version: 20.19.39
       prisma:
         specifier: ^6.6.0
         version: 6.19.3(typescript@5.9.3)

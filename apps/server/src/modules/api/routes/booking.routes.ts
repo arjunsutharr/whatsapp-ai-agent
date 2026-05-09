@@ -14,7 +14,7 @@ import { getCalendarSyncQueue } from '../../booking/queues.js';
 import { scheduleReminders, cancelReminders } from '../../booking/reminder-scheduler.js';
 import { getRedis } from '../../../infra/service-registry.js';
 import { createModuleLogger } from '../../../infra/logger.js';
-import { parseDateInTz, addDaysInTz } from '../../../infra/date-utils.js';
+import { parseDateInTz, addDaysInTz, getBusinessTimezone } from '../../../infra/date-utils.js';
 
 const log = createModuleLogger('api:booking');
 const router = Router();
@@ -28,13 +28,14 @@ router.use(authMiddleware);
 
 router.get('/slots', async (req, res) => {
   try {
-    const { date, timezone = 'Asia/Kolkata' } = req.query as { date?: string; timezone?: string };
+    const { date, timezone } = req.query as { date?: string; timezone?: string };
+    const tz = timezone || await getBusinessTimezone();
     if (!date) {
       res.status(400).json({ success: false, error: 'date query param required (YYYY-MM-DD)' });
       return;
     }
 
-    const parsedDate = parseDateInTz(date, timezone);
+    const parsedDate = parseDateInTz(date, tz);
     if (isNaN(parsedDate.getTime())) {
       res.status(400).json({ success: false, error: 'Invalid date format' });
       return;
@@ -43,11 +44,11 @@ router.get('/slots', async (req, res) => {
     // Fetch Google Calendar events for conflict checking (best-effort)
     let googleEvents: { start: Date; end: Date }[] = [];
     try {
-      const dayEnd = addDaysInTz(parsedDate, 1, timezone);
+      const dayEnd = addDaysInTz(parsedDate, 1, tz);
       googleEvents = await gcal.getCalendarEvents(parsedDate, dayEnd);
     } catch { /* proceed without */ }
 
-    const slots = await engine.getAvailableSlots(parsedDate, timezone, googleEvents);
+    const slots = await engine.getAvailableSlots(parsedDate, tz, googleEvents);
     res.json({ success: true, data: slots });
   } catch (err: any) {
     log.error({ error: err.message }, 'Get slots failed');
@@ -120,7 +121,7 @@ router.post('/appointments', async (req, res) => {
       phoneNumber: phoneNumber.replace(/\D/g, ''),
       startTimeUtc: new Date(startTimeUtc),
       endTimeUtc: new Date(endTimeUtc),
-      timezone: timezone || 'Asia/Kolkata',
+      timezone: timezone || await getBusinessTimezone(),
       notes,
       createdBy: createdBy || 'admin',
     }, redis);
@@ -280,7 +281,7 @@ router.put('/availability', async (req, res) => {
             bufferMinutes: rule.bufferMinutes || 0,
             isEnabled: rule.isEnabled,
             label: rule.label,
-            timezone: rule.timezone || 'Asia/Kolkata',
+            timezone: rule.timezone || await getBusinessTimezone(),
           },
         });
       } else {
@@ -293,7 +294,7 @@ router.put('/availability', async (req, res) => {
             bufferMinutes: rule.bufferMinutes || 0,
             isEnabled: rule.isEnabled ?? true,
             label: rule.label,
-            timezone: rule.timezone || 'Asia/Kolkata',
+            timezone: rule.timezone || await getBusinessTimezone(),
           },
         });
       }

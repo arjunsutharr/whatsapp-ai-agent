@@ -16,6 +16,28 @@
  */
 
 import { DateTime } from 'luxon';
+import { prisma } from '@repo/database';
+
+const DEFAULT_TIMEZONE = 'Asia/Kolkata';
+let _cachedTimezone: string | null = null;
+let _tzCacheExpiry = 0;
+
+/**
+ * Get the business timezone from settings.
+ * Caches for 5 minutes to avoid repeated DB calls.
+ */
+export async function getBusinessTimezone(): Promise<string> {
+  const now = Date.now();
+  if (_cachedTimezone && now < _tzCacheExpiry) return _cachedTimezone;
+  try {
+    const settings = await prisma.bookingSettings.findUnique({ where: { id: 'default' } });
+    _cachedTimezone = settings?.businessTimezone || DEFAULT_TIMEZONE;
+    _tzCacheExpiry = now + 5 * 60 * 1000; // 5 min cache
+    return _cachedTimezone;
+  } catch {
+    return _cachedTimezone || DEFAULT_TIMEZONE;
+  }
+}
 
 // ============================
 // Types
@@ -220,4 +242,15 @@ export function getNextWeekdayInTz(fromDate: Date, targetWeekdayJS: number, time
 export function getTimePartsInTz(date: Date, timezone: string): { hour: number; minute: number } {
   const dt = DateTime.fromJSDate(date, { zone: timezone });
   return { hour: dt.hour, minute: dt.minute };
+}
+
+/**
+ * Calculate milliseconds until the next occurrence of a specific time in a timezone.
+ * E.g., msUntilNextTime(0, 0, 'Asia/Kolkata') → ms until next 12:00 AM IST.
+ */
+export function msUntilNextTime(hour: number, minute: number, timezone: string): number {
+  const now = DateTime.now().setZone(timezone);
+  let target = now.set({ hour, minute, second: 0, millisecond: 0 });
+  if (target <= now) target = target.plus({ days: 1 });
+  return target.toMillis() - now.toMillis();
 }

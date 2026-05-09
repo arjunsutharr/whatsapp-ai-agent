@@ -2,7 +2,7 @@ import type Redis from 'ioredis';
 import type { IntentClass } from '@repo/shared';
 import { CACHEABLE_INTENTS } from '@repo/shared';
 import { createModuleLogger } from '../../infra/logger.js';
-import { formatDateInTz } from '../../infra/date-utils.js';
+import { formatDateInTz, getBusinessTimezone } from '../../infra/date-utils.js';
 
 const log = createModuleLogger('ai:cache');
 
@@ -148,7 +148,7 @@ export class ResponseCache {
    */
   async getAnalytics(): Promise<CacheAnalytics> {
     try {
-      const today = formatDateInTz(new Date(), 'Asia/Kolkata');
+      const today = formatDateInTz(new Date(), await getBusinessTimezone());
       const [hits, misses] = await Promise.all([
         this.redis.get(`${ANALYTICS_PREFIX}hits:${today}`),
         this.redis.get(`${ANALYTICS_PREFIX}misses:${today}`),
@@ -191,7 +191,7 @@ export class ResponseCache {
 
   private async trackHit(): Promise<void> {
     try {
-      const today = formatDateInTz(new Date(), 'Asia/Kolkata');
+      const today = formatDateInTz(new Date(), await getBusinessTimezone());
       const key = `${ANALYTICS_PREFIX}hits:${today}`;
       await this.redis.incr(key);
       await this.redis.expire(key, 86400 * 2); // Keep 2 days
@@ -200,7 +200,7 @@ export class ResponseCache {
 
   private async trackMiss(): Promise<void> {
     try {
-      const today = formatDateInTz(new Date(), 'Asia/Kolkata');
+      const today = formatDateInTz(new Date(), await getBusinessTimezone());
       const key = `${ANALYTICS_PREFIX}misses:${today}`;
       await this.redis.incr(key);
       await this.redis.expire(key, 86400 * 2);

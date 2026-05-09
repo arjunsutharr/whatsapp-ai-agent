@@ -12,6 +12,7 @@ let _responseCache: ResponseCache | null = null;
 let _geminiProvider: GeminiProvider | null = null;
 let _whatsappClient: WhatsAppClient | null = null;
 let _redis: Redis | null = null;
+let _geminiApiKeys: string[] = [];
 
 export function setResponseCache(cache: ResponseCache): void {
   _responseCache = cache;
@@ -43,4 +44,12 @@ export function setRedis(redis: Redis): void {
 
 export function getRedis(): Redis | null {
   return _redis;
+}
+
+export function setGeminiApiKeys(keys: string[]): void {
+  _geminiApiKeys = keys;
+}
+
+export function getGeminiApiKeys(): string[] {
+  return _geminiApiKeys;
 }

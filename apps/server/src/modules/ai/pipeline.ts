@@ -123,7 +123,7 @@ export function createPipeline(deps: PipelineDeps) {
 
       // ===== STEP 4.5: Intent Classification (PRE-GENERATION) =====
       t = Date.now();
-      const intentResult = deps.intentClassifier.classify(text);
+      const intentResult = await deps.intentClassifier.classifyAsync(text);
       const detectedIntent = intentResult.intent;
       const conversationMode = deps.intentClassifier.inferConversationMode(detectedIntent);
 

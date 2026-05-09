@@ -614,3 +614,20 @@ export async function getCustomerAppointmentsByContact(
   // Fallback: search by phone (for old bookings without contactId)
   return getCustomerAppointments(phoneNumber);
 }
+
+/**
+ * Auto-complete past appointments that are still PENDING/CONFIRMED.
+ * Should be called periodically (e.g., every hour) to keep data clean.
+ * Returns the number of appointments marked as COMPLETED.
+ */
+export async function autoCompletePastAppointments(): Promise<number> {
+  const result = await prisma.appointment.updateMany({
+    where: {
+      endTimeUtc: { lt: new Date() },
+      status: { in: [AppointmentStatus.PENDING, AppointmentStatus.CONFIRMED] },
+    },
+    data: { status: AppointmentStatus.COMPLETED },
+  });
+
+  return result.count;
+}

@@ -47,6 +47,7 @@ export interface BookingConversationState {
   customerName?: string;
   reservationKey?: string;  // Redis key for temp hold
   expiresAt?: number;       // Unix ms
+  failedAttempts?: number;  // Track consecutive parse failures for stuck-loop exit
 }
 
 export interface AppointmentWithReminders {

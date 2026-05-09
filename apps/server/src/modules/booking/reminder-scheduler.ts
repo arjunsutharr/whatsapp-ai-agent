@@ -14,7 +14,7 @@
 import { prisma, ReminderStatus } from '@repo/database';
 import { getBookingRemindersQueue } from './queues.js';
 import { createModuleLogger } from '../../infra/logger.js';
-import { getTimePartsInTz, setTimeInTz, addDaysInTz } from '../../infra/date-utils.js';
+import { getTimePartsInTz, setTimeInTz, addDaysInTz, getBusinessTimezone } from '../../infra/date-utils.js';
 import {
   REMINDER_CONFIGS,
   ROLLING_WINDOW_MS,
@@ -46,9 +46,10 @@ export async function scheduleReminders(appointmentId: string): Promise<void> {
   if (!appointment) return;
 
   const settings = await prisma.bookingSettings.findUnique({ where: { id: 'default' } });
-  const timezone = settings?.businessTimezone || 'Asia/Kolkata';
+  const timezone = await getBusinessTimezone();
   const queue = getBookingRemindersQueue();
   const now = Date.now();
+  let scheduledCount = 0;
 
   for (const config of REMINDER_CONFIGS) {
     const scheduledFor = computeSendTime(config, appointment.startTimeUtc, timezone);
@@ -119,12 +120,16 @@ export async function scheduleReminders(appointmentId: string): Promise<void> {
     });
 
     log.info({ appointmentId, type: config.type, delayMs: delay }, 'Reminder scheduled');
+    scheduledCount++;
   }
 
-  await prisma.appointment.update({
-    where: { id: appointmentId },
-    data: { reminderScheduled: true },
-  });
+  // Only mark as scheduled if at least 1 reminder was actually created
+  if (scheduledCount > 0) {
+    await prisma.appointment.update({
+      where: { id: appointmentId },
+      data: { reminderScheduled: true },
+    });
+  }
 }
 
 /**

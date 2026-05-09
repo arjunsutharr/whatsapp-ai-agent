@@ -138,9 +138,10 @@ async function main() {
   const responseCache = new ResponseCache(redis, dbSettings?.responseCacheTtlMs || 3600000);
 
   // Register cache and provider for cross-module access (dashboard routes need them)
-  const { setResponseCache, setGeminiProvider, setWhatsAppClient, setRedis } = await import('./infra/service-registry.js');
+  const { setResponseCache, setGeminiProvider, setWhatsAppClient, setRedis, setGeminiApiKeys } = await import('./infra/service-registry.js');
   setResponseCache(responseCache);
   setGeminiProvider(geminiProvider);
+  setGeminiApiKeys(geminiApiKeys);
   setRedis(redis);
 
   // ===== Resolve Circular Dependencies with Lazy Refs =====
@@ -406,6 +407,30 @@ async function main() {
     }
   }, 30 * 60 * 1000);
 
+  // Auto-complete past appointments — every hour + run on startup
+  const { autoCompletePastAppointments } = await import('./modules/booking/scheduling-engine.js');
+  autoCompletePastAppointments().then(count => {
+    if (count > 0) log.info({ count }, '✅ Startup: auto-completed past appointments');
+  }).catch(() => { /* non-critical */ });
+
+  // Schedule auto-complete at 12:00 AM daily (business timezone)
+  const { msUntilNextTime, getBusinessTimezone } = await import('./infra/date-utils.js');
+  const bizTz = await getBusinessTimezone();
+  const msUntilMidnight = msUntilNextTime(0, 0, bizTz);
+
+  let autoCompleteCronTimeout: ReturnType<typeof setTimeout>;
+  const runAutoComplete = async () => {
+    try {
+      const count = await autoCompletePastAppointments();
+      if (count > 0) log.info({ count }, '✅ Auto-completed past appointments (midnight cron)');
+    } catch (err) {
+      log.warn({ error: err instanceof Error ? err.message : String(err) }, 'Auto-complete cron failed');
+    }
+    autoCompleteCronTimeout = setTimeout(runAutoComplete, 24 * 60 * 60 * 1000);
+  };
+  autoCompleteCronTimeout = setTimeout(runAutoComplete, msUntilMidnight);
+  log.info({ msUntilMidnight, hours: (msUntilMidnight / 3600000).toFixed(1) }, '🕛 Auto-complete scheduled for midnight IST');
+
   // Identity reconciliation — every 30 minutes, re-attempt phone resolution for unresolved contacts
   const identityReconInterval = setInterval(async () => {
     try {
@@ -425,7 +450,7 @@ async function main() {
   onShutdown(async () => { log.info('Disconnecting WhatsApp...'); await whatsappClient.disconnect(); });
   onShutdown(async () => { log.info('Cleaning up SSE...'); sseManager.cleanup(); });
   onShutdown(async () => { log.info('Cleaning up batcher...'); batcher.cleanup(); });
-  onShutdown(async () => { log.info('Stopping periodic tasks...'); clearInterval(staleResetInterval); clearInterval(reminderCronInterval); clearInterval(identityReconInterval); });
+  onShutdown(async () => { log.info('Stopping periodic tasks...'); clearInterval(staleResetInterval); clearInterval(reminderCronInterval); clearTimeout(autoCompleteCronTimeout); clearInterval(identityReconInterval); });
   onShutdown(async () => { log.info('Closing booking workers...'); await reminderWorker.close(); await calendarSyncWorker.close(); await closeBookingQueues(); });
   onShutdown(async () => { log.info('Closing Redis...'); redis.disconnect(); });
   onShutdown(async () => { log.info('Closing database...'); await prisma.$disconnect(); });

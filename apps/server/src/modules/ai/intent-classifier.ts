@@ -1,8 +1,12 @@
 import type { IntentClass, IntentResult } from '@repo/shared';
 import { SPAM_PATTERNS, ESCALATION_INTENTS } from '@repo/shared';
+import { GoogleGenerativeAI } from '@google/generative-ai';
 import { createModuleLogger } from '../../infra/logger.js';
+import { getGeminiApiKeys } from '../../infra/service-registry.js';
 
 const log = createModuleLogger('ai:intent');
+
+let aiKeyIndex = 0;
 
 /**
  * Lightweight, rule-based intent classifier.
@@ -31,30 +35,31 @@ export class IntentClassifier {
     const lower = cleaned.toLowerCase();
     const words = lower.replace(/[^\w\s]/g, '').split(/\s+/).filter(Boolean);
 
-    // 2. Escalation / human support — fast track
+    // 2. Booking / scheduling — check BEFORE escalation so
+    //    "I want to talk to teacher" routes to booking, not human_support
+    if (this.checkBooking(lower)) {
+      return { intent: 'booking', confidence: 0.85, keywords: this.extractTopKeywords(words, 3) };
+    }
+
+    // 3. Escalation / human support — only when explicitly asking for "human/person/agent"
     const escalation = this.checkEscalation(lower);
     if (escalation) return escalation;
 
-    // 3. Frustration detection — repeated confusion/anger → escalate faster
+    // 4. Frustration detection — repeated confusion/anger → escalate faster
     const frustration = this.checkFrustration(lower);
     if (frustration) return frustration;
 
-    // 4. Complaint
+    // 5. Complaint
     const complaint = this.checkComplaint(lower);
     if (complaint) return complaint;
 
-    // 5. Refund
+    // 6. Refund
     const refund = this.checkRefund(lower);
     if (refund) return refund;
 
-    // 6. Pricing
+    // 7. Pricing
     if (this.checkPricing(lower)) {
       return { intent: 'pricing', confidence: 0.85, keywords: this.extractTopKeywords(words, 3) };
-    }
-
-    // 7. Booking / scheduling
-    if (this.checkBooking(lower)) {
-      return { intent: 'booking', confidence: 0.85, keywords: this.extractTopKeywords(words, 3) };
     }
 
     // 8. Greeting — only if short message
@@ -62,7 +67,7 @@ export class IntentClassifier {
       return { intent: 'greeting', confidence: 0.95, keywords: [] };
     }
 
-    // 9. General help / support request — common Hindi/Hinglish/English help phrases
+    // 9. General help / support request
     if (this.checkGeneralHelp(lower)) {
       return { intent: 'faq', confidence: 0.8, keywords: this.extractTopKeywords(words, 3) };
     }
@@ -73,7 +78,83 @@ export class IntentClassifier {
     }
 
     // 11. General — fallback
-    return { intent: 'general', confidence: 0.6, keywords: this.extractTopKeywords(words, 3) };
+    return { intent: 'general', confidence: 0.5, keywords: this.extractTopKeywords(words, 3) };
+  }
+
+  /**
+   * Hybrid classify: regex first, AI fallback for ambiguous cases.
+   * Only calls AI when regex confidence is low (general/faq < 0.8).
+   */
+  async classifyAsync(text: string): Promise<IntentResult> {
+    const regexResult = this.classify(text);
+
+    // High-confidence regex results — trust them
+    if (regexResult.confidence >= 0.8) {
+      return regexResult;
+    }
+
+    // Low confidence (general/faq fallback) — ask AI
+    const aiResult = await this.classifyWithAI(text);
+    if (aiResult && aiResult.confidence > regexResult.confidence) {
+      log.debug({ text: text.slice(0, 50), regexIntent: regexResult.intent, aiIntent: aiResult.intent }, 'AI override');
+      return aiResult;
+    }
+
+    return regexResult;
+  }
+
+  /**
+   * Lightweight AI intent classification.
+   * Uses Gemini Flash with minimal tokens to classify ambiguous messages.
+   */
+  private async classifyWithAI(text: string): Promise<IntentResult | null> {
+    try {
+      const keys = getGeminiApiKeys();
+      if (keys.length === 0) return null;
+
+      const key = keys[aiKeyIndex % keys.length];
+      aiKeyIndex++;
+
+      const ai = new GoogleGenerativeAI(key);
+      const model = ai.getGenerativeModel({
+        model: 'gemini-2.0-flash',
+        generationConfig: { maxOutputTokens: 20, temperature: 0 },
+      });
+
+      const prompt = `Classify this WhatsApp message into ONE category.
+Categories: booking, greeting, faq, pricing, complaint, refund, human_support, spam, general
+
+"booking" = wants to book/schedule/reschedule appointment, meet teacher, talk to someone, connect with staff, visit, consult, call karna, baat karna, milna hai
+"human_support" = explicitly frustrated with AI/bot and wants a real human/person/agent
+"greeting" = just saying hi/hello
+"faq" = asking a question about services/products
+"pricing" = asking about cost/fees
+"complaint" = unhappy about service quality
+"refund" = wants money back
+"spam" = gibberish/ads
+"general" = none of the above
+
+Message: "${text.slice(0, 200)}"
+
+Respond with ONLY the category name, nothing else.`;
+
+      const result = await model.generateContent(prompt);
+      const response = result.response.text().trim().toLowerCase();
+
+      const validIntents: IntentClass[] = ['booking', 'greeting', 'faq', 'pricing', 'complaint', 'refund', 'human_support', 'spam', 'general'];
+      if (validIntents.includes(response as IntentClass)) {
+        return {
+          intent: response as IntentClass,
+          confidence: 0.9,
+          keywords: [],
+        };
+      }
+
+      return null;
+    } catch (err: any) {
+      log.warn({ error: err.message }, 'AI intent fallback failed');
+      return null;
+    }
   }
 
   /**
@@ -175,7 +256,28 @@ export class IntentClassifier {
   }
 
   private checkBooking(text: string): boolean {
-    return /\b(book|appointment|join|register|enroll|slot|batch|schedule|timing|samay|class|classes|reschedule|available|availability|milna|milega|time.*milega|appointment.*book|book.*appointment|cancel.*appointment|appointment.*cancel|my.*appointment|mera.*appointment|kab.*mil|slot.*available|free.*slot|want.*talk|want.*meet|want.*consult|want.*visit|want.*come|want.*discuss|baat.*karni|milna.*hai|aana.*chahta|consultation|consult|meet.*you|visit.*you|talk.*to.*you|come.*there|session|can.*i.*come|i.*want.*to.*come|cancel\s*(it|that|this|those|them|karo|kar\s*do|booking)(\s+too)?|hata\s*do|cancel\s*kar\s*dijiye)\b/.test(text);
+    const bookingPatterns = [
+      // English booking
+      /\b(book|appointment|join|register|enroll|slot|batch|schedule|timing|session)\b/,
+      /\b(reschedule|cancel\s*(it|that|this|those|them|karo|kar\s*do|booking)(\s+too)?)\b/,
+      /\b(available|availability|free\s*slot)\b/,
+      // English connect/talk/meet → booking
+      /\b(want|need|like)\b.*(talk|speak|meet|consult|visit|discuss|come|connect)\b/,
+      /\b(talk|speak|meet|consult|visit)\b.*(to|with)?\s*(you|teacher|sir|madam|mam|doctor|ma'?am)\b/,
+      /\b(can\s*i\s*come|i\s*want\s*to\s*come|consultation)\b/,
+      // Hindi/Hinglish booking
+      /\b(samay|class|classes)\b/,
+      /\b(milna|milega|milna\s*hai|milna\s*chahta|milna\s*chahti)\b/,
+      /\b(baat\s*karni|baat\s*karna|baat\s*krni|baat\s*krna)\b/,
+      /\b(phone\s*par|phone\s*pe|call\s*karna|call\s*karni|call\s*krna)\b/,
+      /\b(aana\s*chahta|aana\s*chahti|aana\s*hai)\b/,
+      /\b(appointment\s*book|book\s*appointment|my\s*appointment|mera\s*appointment)\b/,
+      /\b(kab\s*mil|slot\s*available|time\s*milega)\b/,
+      /\b(hata\s*do|cancel\s*kar\s*dijiye)\b/,
+      /\b(connect\s*karo|connect\s*kar\s*do|connect\s*karwao)\b/,
+      /\b(apse|aapse|unse|inse)\b.*(baat|milna|connect)\b/,
+    ];
+    return bookingPatterns.some(p => p.test(text));
   }
 
   private checkGreeting(text: string, words: string[]): boolean {

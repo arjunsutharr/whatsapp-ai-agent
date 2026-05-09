@@ -6,23 +6,23 @@
 
 import { GoogleGenerativeAI } from '@google/generative-ai';
 import { createModuleLogger } from '../../infra/logger.js';
-import { getDayPartsInTz, formatDateInTz } from '../../infra/date-utils.js';
+import { getDayPartsInTz, getBusinessTimezone } from '../../infra/date-utils.js';
+import { getGeminiApiKeys } from '../../infra/service-registry.js';
 
 const log = createModuleLogger('booking:intent');
 
-let model: ReturnType<InstanceType<typeof GoogleGenerativeAI>['getGenerativeModel']> | null = null;
+let keyIndex = 0;
 
 function getModel() {
-  if (!model) {
-    const keys = (process.env.GEMINI_API_KEYS || process.env.GEMINI_API_KEY || '').split(',').filter(Boolean);
-    if (keys.length === 0) throw new Error('No Gemini API keys configured');
-    const ai = new GoogleGenerativeAI(keys[0]);
-    model = ai.getGenerativeModel({
-      model: 'gemini-2.0-flash',
-      generationConfig: { maxOutputTokens: 100, temperature: 0 },
-    });
-  }
-  return model;
+  const keys = getGeminiApiKeys();
+  if (keys.length === 0) throw new Error('No Gemini API keys registered — call setGeminiApiKeys() first');
+  const key = keys[keyIndex % keys.length];
+  keyIndex++;
+  const ai = new GoogleGenerativeAI(key);
+  return ai.getGenerativeModel({
+    model: 'gemini-2.0-flash',
+    generationConfig: { maxOutputTokens: 100, temperature: 0 },
+  });
 }
 
 export type BookingStep = 'ASK_DATE' | 'ASK_TIME' | 'CONFIRM' | 'CANCEL_CONFIRM' | 'RESCHEDULE_DATE' | 'RESCHEDULE_TIME';
@@ -33,7 +33,12 @@ export interface ParsedBookingIntent {
   raw: string;
 }
 
-const STEP_PROMPTS: Record<BookingStep, string> = {
+async function getStepPrompts(): Promise<Record<BookingStep, string>> {
+  const tz = await getBusinessTimezone();
+  const p = getDayPartsInTz(new Date(), tz);
+  const todayStr = `${String(p.day).padStart(2,'0')}/${String(p.month).padStart(2,'0')}/${p.year}`;
+
+  return {
   ASK_DATE: `You are parsing a user's reply during an appointment booking flow.
 The user was shown 3 date options:
 1. Tomorrow
@@ -43,7 +48,7 @@ The user was shown 3 date options:
 They may also type a date directly in ANY format — conversational, formal, abbreviated, Hindi, Hinglish, etc.
 They may also want to cancel the booking flow.
 
-Today's date is: ${(() => { const p = getDayPartsInTz(new Date(), 'Asia/Kolkata'); return `${String(p.day).padStart(2,'0')}/${String(p.month).padStart(2,'0')}/${p.year}`; })()}
+Today's date is: ${todayStr}
 
 Parse the user's message and respond with EXACTLY one line in this format:
 ACTION:VALUE
@@ -76,24 +81,33 @@ Examples:
   ASK_TIME: `You are parsing a user's reply during appointment slot selection.
 The user was shown numbered time slots (e.g., 1. 02:00 PM - 02:30 PM, 2. 03:00 PM, etc.)
 They may want to select a slot, see all available slots, change the date, or cancel.
+They may respond in English, Hindi, Hinglish, or any casual format.
 
 Parse the user's message and respond with EXACTLY one line:
 ACTION:VALUE
 
 Where ACTION is one of:
-- select_option:N (if they pick slot number N, or say "first", "third", etc.)
-- provide_time:TIME_TEXT (if they specify a time like "3pm", "afternoon", "morning slot")
+- select_option:N (if they pick slot number N, or say "first", "third", ordinal numbers, or indicate a specific numbered option)
+- provide_time:H:MM AM/PM (if they specify a time — ALWAYS convert to standard format like "4:00 PM")
 - show_slots (if they want to see all slots / other slots / more options)
 - change_date (if they want a different date / another day)
 - cancel_flow (if they want to stop/exit)
 - unknown
 
+IMPORTANT: For provide_time, ALWAYS normalize the time to "H:MM AM/PM" format. Never return raw Hinglish.
+
 Examples:
 "2" → select_option:2
 "the third one" → select_option:3
 "teesra" → select_option:3
-"3pm" → provide_time:3pm
-"morning" → provide_time:morning
+"3pm" → provide_time:3:00 PM
+"4bje theek h" → provide_time:4:00 PM
+"4 baje" → provide_time:4:00 PM
+"shaam 5 baje" → provide_time:5:00 PM
+"subah 10 baje" → provide_time:10:00 AM
+"morning" → provide_time:10:00 AM
+"afternoon" → provide_time:2:00 PM
+"dopahar ko" → provide_time:2:00 PM
 "show all slots" → show_slots
 "other slots" → show_slots
 "sab dikhao" → show_slots
@@ -137,14 +151,16 @@ ACTION:VALUE format: select_option:N | provide_date:TEXT | cancel_flow | unknown
 
   RESCHEDULE_TIME: `Same as ASK_TIME. Parse slot selection.
 ACTION:VALUE format: select_option:N | provide_time:TEXT | cancel_flow | unknown`,
-};
+  };
+}
 
 export async function parseBookingIntent(
   step: BookingStep,
   userMessage: string,
 ): Promise<ParsedBookingIntent> {
   try {
-    const prompt = `${STEP_PROMPTS[step]}\n\nUser message: "${userMessage}"\n\nRespond with ONLY the ACTION:VALUE line, nothing else.`;
+    const stepPrompts = await getStepPrompts();
+    const prompt = `${stepPrompts[step]}\n\nUser message: "${userMessage}"\n\nRespond with ONLY the ACTION:VALUE line, nothing else.`;
 
     const result = await getModel().generateContent(prompt);
     const response = result.response.text().trim();
@@ -189,7 +205,7 @@ function parseResponse(response: string, raw: string): ParsedBookingIntent {
  */
 export async function extractDateWithAI(text: string): Promise<string | null> {
   try {
-    const p = getDayPartsInTz(new Date(), 'Asia/Kolkata');
+    const p = getDayPartsInTz(new Date(), await getBusinessTimezone());
     const today = `${String(p.day).padStart(2,'0')}/${String(p.month).padStart(2,'0')}/${p.year}`;
     const prompt = `Today is ${today}.
 Extract the date from this text and return ONLY the date in DD/MM/YYYY format.

@@ -391,7 +391,13 @@ async function main() {
   const calendarSyncWorker = startCalendarSyncWorker(redis);
   log.info('📅 Booking system initialized (queues + workers)');
 
-  // Rolling reminder scheduler — every 30 minutes
+  // Rolling reminder scheduler — every 30 minutes + run immediately on startup
+  scheduleUpcomingReminders().then(count => {
+    if (count > 0) log.info({ count }, '📅 Startup: scheduled pending reminders');
+  }).catch(err => {
+    log.warn({ error: err instanceof Error ? err.message : String(err) }, 'Startup reminder scheduling failed');
+  });
+
   const reminderCronInterval = setInterval(async () => {
     try {
       await scheduleUpcomingReminders();

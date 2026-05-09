@@ -21,7 +21,7 @@ import { scheduleReminders } from './reminder-scheduler.js';
 import { cancelReminders } from './reminder-scheduler.js';
 import { reserveSlot, releaseReservation } from './scheduling-engine.js';
 import type { BookingConversationState, TimeSlot, BookingResponse } from './types.js';
-import { parseBookingIntent } from './booking-intent-parser.js';
+import { parseBookingIntent, extractDateWithAI } from './booking-intent-parser.js';
 import { createModuleLogger } from '../../infra/logger.js';
 import {
   formatDateInTz,
@@ -335,6 +335,19 @@ async function handleDateSelection(
   }
 
   const parsed = parseNaturalDate(dateText, timezone);
+
+  // AI fallback: if deterministic parser failed, ask AI to extract date as DD/MM/YYYY
+  if (!parsed.date) {
+    const aiDate = await extractDateWithAI(text);
+    if (aiDate) {
+      const reParsed = parseNaturalDate(aiDate, timezone);
+      if (reParsed.date) {
+        parsed.date = reParsed.date;
+        parsed.confidence = reParsed.confidence;
+        parsed.timePreference = reParsed.timePreference || parsed.timePreference;
+      }
+    }
+  }
 
   if (!parsed.date) {
     return { type: 'text', text: 'I couldn\'t understand that date. Could you try again?\n\nExamples: "tomorrow", "next Monday", "20/05/2026"' };
@@ -996,6 +1009,19 @@ async function handleRescheduleDateSelection(
   }
 
   const parsed = parseNaturalDate(dateText, timezone);
+
+  // AI fallback: if deterministic parser failed, ask AI to extract date
+  if (!parsed.date) {
+    const aiDate = await extractDateWithAI(text);
+    if (aiDate) {
+      const reParsed = parseNaturalDate(aiDate, timezone);
+      if (reParsed.date) {
+        parsed.date = reParsed.date;
+        parsed.confidence = reParsed.confidence;
+      }
+    }
+  }
+
   if (!parsed.date) {
     return { type: 'text', text: 'I couldn\'t understand that date. Please try again.\n\nExamples: "tomorrow", "next Monday", "20/05/2026"' };
   }

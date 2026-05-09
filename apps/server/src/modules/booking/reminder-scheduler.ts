@@ -8,29 +8,34 @@
  * - Idempotency keys prevent duplicate sends
  * - Stores BullMQ job IDs for cancellation
  * - Business-hours-aware delivery (clamp to 8AM–9PM)
+ * - Supports both 'before' (relative) and 'fixed_time' (absolute) timing modes
  */
 
-import { prisma, ReminderType, ReminderStatus } from '@repo/database';
+import { prisma, ReminderStatus } from '@repo/database';
 import { getBookingRemindersQueue } from './queues.js';
 import { createModuleLogger } from '../../infra/logger.js';
 import { getTimePartsInTz, setTimeInTz, addDaysInTz } from '../../infra/date-utils.js';
+import {
+  REMINDER_CONFIGS,
+  ROLLING_WINDOW_MS,
+  DEFAULT_DELIVERY_START,
+  DEFAULT_DELIVERY_END,
+  type ReminderConfig,
+} from './reminder-config.js';
 
 const log = createModuleLogger('booking:reminders');
 
-const ROLLING_WINDOW_MS = 48 * 60 * 60 * 1000; // 48 hours
+/**
+ * Compute the raw send time for a reminder based on its timing mode.
+ */
+function computeSendTime(config: ReminderConfig, appointmentStart: Date, timezone: string): Date {
+  if (config.timing.mode === 'before') {
+    return new Date(appointmentStart.getTime() - config.timing.offsetMs);
+  }
 
-interface ReminderConfig {
-  type: ReminderType;
-  offsetMs: number;       // How long before appointment
-  messageTemplate: 'admin_day_before' | 'admin_same_day' | 'customer_day_before' | 'customer_same_day';
+  // fixed_time: send at a specific clock time on the appointment day
+  return setTimeInTz(appointmentStart, config.timing.hour, config.timing.minute, timezone);
 }
-
-const REMINDER_CONFIGS: ReminderConfig[] = [
-  { type: ReminderType.ADMIN_DAY_BEFORE, offsetMs: 24 * 60 * 60 * 1000, messageTemplate: 'admin_day_before' },
-  { type: ReminderType.ADMIN_SAME_DAY, offsetMs: 2 * 60 * 60 * 1000, messageTemplate: 'admin_same_day' },
-  { type: ReminderType.CUSTOMER_DAY_BEFORE, offsetMs: 24 * 60 * 60 * 1000, messageTemplate: 'customer_day_before' },
-  { type: ReminderType.CUSTOMER_SAME_DAY, offsetMs: 1 * 60 * 60 * 1000, messageTemplate: 'customer_same_day' },
-];
 
 /**
  * Schedule reminders for an appointment.
@@ -41,11 +46,12 @@ export async function scheduleReminders(appointmentId: string): Promise<void> {
   if (!appointment) return;
 
   const settings = await prisma.bookingSettings.findUnique({ where: { id: 'default' } });
+  const timezone = settings?.businessTimezone || 'Asia/Kolkata';
   const queue = getBookingRemindersQueue();
   const now = Date.now();
 
   for (const config of REMINDER_CONFIGS) {
-    const scheduledFor = new Date(appointment.startTimeUtc.getTime() - config.offsetMs);
+    const scheduledFor = computeSendTime(config, appointment.startTimeUtc, timezone);
 
     // Skip if already past
     if (scheduledFor.getTime() <= now) continue;
@@ -62,19 +68,20 @@ export async function scheduleReminders(appointmentId: string): Promise<void> {
     });
     if (existing) continue;
 
-    // Clamp to business hours
-    const deliveryTime = clampToBusinessHours(
-      scheduledFor,
-      settings?.reminderDeliveryStart || '08:00',
-      settings?.reminderDeliveryEnd || '21:00',
-      settings?.businessTimezone || 'Asia/Kolkata',
-    );
+    // Clamp to business hours (skip for fixed_time — already set intentionally)
+    const deliveryTime = config.timing.mode === 'fixed_time'
+      ? scheduledFor
+      : clampToBusinessHours(
+          scheduledFor,
+          settings?.reminderDeliveryStart || DEFAULT_DELIVERY_START,
+          settings?.reminderDeliveryEnd || DEFAULT_DELIVERY_END,
+          timezone,
+        );
 
     const delay = Math.max(deliveryTime.getTime() - now, 1000);
 
     // Determine target phone number
-    const isAdminReminder = config.type === ReminderType.ADMIN_DAY_BEFORE || config.type === ReminderType.ADMIN_SAME_DAY;
-    const phoneNumber = isAdminReminder
+    const phoneNumber = config.target === 'admin'
       ? (settings?.adminWhatsappNumber || process.env.ADMIN_WHATSAPP_NUMBER || '')
       : appointment.phoneNumber;
 
@@ -92,7 +99,7 @@ export async function scheduleReminders(appointmentId: string): Promise<void> {
         phoneNumber,
         customerName: appointment.customerName,
         startTimeUtc: appointment.startTimeUtc.toISOString(),
-        timezone: appointment.timezone,
+        timezone,
         messageTemplate: config.messageTemplate,
         idempotencyKey,
       },

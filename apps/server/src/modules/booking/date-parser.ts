@@ -44,6 +44,38 @@ const TIME_PERIOD_MAP: Record<string, { hour: number; minute: number }> = {
   'lunch ke baad': { hour: 14, minute: 0 },
 };
 
+const MONTH_MAP: Record<string, number> = {
+  jan: 1, january: 1,
+  feb: 2, february: 2,
+  mar: 3, march: 3,
+  apr: 4, april: 4,
+  may: 5,
+  jun: 6, june: 6,
+  jul: 7, july: 7,
+  aug: 8, august: 8,
+  sep: 9, sept: 9, september: 9,
+  oct: 10, october: 10,
+  nov: 11, november: 11,
+  dec: 12, december: 12,
+};
+
+/**
+ * Strip conversational filler from input before parsing.
+ */
+function stripConversationalPrefix(text: string): string {
+  return text
+    .replace(/^(how about|what about|let'?s do|let'?s try|maybe|i want|i'd like|i would like|can we do|can i do|what about|ok |okay )/i, '')
+    .replace(/\?$/, '')
+    .trim();
+}
+
+/**
+ * Strip ordinal suffixes: 1st → 1, 2nd → 2, 3rd → 3, 13th → 13
+ */
+function stripOrdinal(text: string): string {
+  return text.replace(/(\d+)(st|nd|rd|th)/gi, '$1');
+}
+
 export interface ParsedDate {
   date: Date | null;
   timePreference?: { hour: number; minute: number };
@@ -64,7 +96,8 @@ export function parseNaturalDate(
   timezone: string = 'Asia/Kolkata',
   referenceDate: Date = new Date(),
 ): ParsedDate {
-  const text = input.toLowerCase().trim();
+  const cleaned = stripConversationalPrefix(input);
+  const text = stripOrdinal(cleaned).toLowerCase().trim();
   const result: ParsedDate = { date: null, confidence: 'none', raw: input };
 
   // 1. Exact date: YYYY-MM-DD or DD/MM/YYYY or DD-MM-YYYY
@@ -110,6 +143,49 @@ export function parseNaturalDate(
         result.date = d;
         result.confidence = 'exact';
       } catch { /* invalid date */ }
+    }
+  }
+
+  // 2.6 Day + Month name: "13 May", "13 may 2026", "May 13", "may 13 2026"
+  if (!result.date) {
+    // "13 May" or "13 May 2026"
+    const dayMonthMatch = text.match(/\b(\d{1,2})\s+(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?:\s+(\d{4}))?\b/);
+    if (dayMonthMatch) {
+      const day = parseInt(dayMonthMatch[1]);
+      const monthStr = dayMonthMatch[2];
+      const month = MONTH_MAP[monthStr];
+      if (month) {
+        const parts = getDayPartsInTz(referenceDate, timezone);
+        const year = dayMonthMatch[3] ? parseInt(dayMonthMatch[3]) : parts.year;
+        try {
+          const padM = month.toString().padStart(2, '0');
+          const padD = day.toString().padStart(2, '0');
+          const d = parseDateInTz(`${year}-${padM}-${padD}`, timezone);
+          result.date = d;
+          result.confidence = 'exact';
+        } catch { /* invalid date */ }
+      }
+    }
+
+    // "May 13" or "May 13 2026"
+    if (!result.date) {
+      const monthDayMatch = text.match(/\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+(\d{1,2})(?:\s+(\d{4}))?\b/);
+      if (monthDayMatch) {
+        const monthStr = monthDayMatch[1];
+        const day = parseInt(monthDayMatch[2]);
+        const month = MONTH_MAP[monthStr];
+        if (month) {
+          const parts = getDayPartsInTz(referenceDate, timezone);
+          const year = monthDayMatch[3] ? parseInt(monthDayMatch[3]) : parts.year;
+          try {
+            const padM = month.toString().padStart(2, '0');
+            const padD = day.toString().padStart(2, '0');
+            const d = parseDateInTz(`${year}-${padM}-${padD}`, timezone);
+            result.date = d;
+            result.confidence = 'exact';
+          } catch { /* invalid date */ }
+        }
+      }
     }
   }
 

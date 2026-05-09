@@ -211,13 +211,19 @@ function buildReminderMessage(
       return `📅 *Reminder*\n\nYou have an appointment with *${customerName}* tomorrow.\n\n🕐 ${formattedDateTime}\n\nPlease prepare accordingly.`;
 
     case 'admin_same_day':
-      return `⏰ *Upcoming Appointment*\n\nYour appointment with *${customerName}* is coming up soon.\n\n🕐 ${formattedDateTime}`;
+      return `⏰ *Upcoming Appointment*\n\nYour appointment with *${customerName}* is in 1 hour.\n\n🕐 ${formattedDateTime}`;
 
     case 'customer_day_before':
       return `🙏 *Appointment Reminder*\n\nHi ${customerName},\n\nThis is a reminder for your appointment tomorrow.\n\n📅 ${formattedDateTime}\n\nIf you need to reschedule, please let us know.`;
 
+    case 'customer_morning':
+      return `☀️ *Good Morning, ${customerName}!*\n\nJust a reminder — you have an appointment today.\n\n📅 ${formattedDateTime}\n\nWe look forward to seeing you! 🙏`;
+
     case 'customer_same_day':
-      return `⏰ *Appointment Today*\n\nHi ${customerName},\n\nYour appointment is coming up soon!\n\n📅 ${formattedDateTime}\n\nWe look forward to seeing you.`;
+      return `⏰ *Appointment in 2 Hours*\n\nHi ${customerName},\n\nYour appointment is coming up soon!\n\n📅 ${formattedDateTime}\n\nPlease be on time. See you soon! 🙏`;
+
+    case 'customer_1_hour':
+      return `🔔 *Starting in 1 Hour!*\n\nHi ${customerName},\n\nYour appointment begins in about 1 hour.\n\n📅 ${formattedDateTime}\n\nSee you shortly! 🙏`;
 
     default:
       return `Reminder: Your appointment is on ${formattedDateTime}.`;

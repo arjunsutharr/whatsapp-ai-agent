@@ -6,6 +6,7 @@
 
 import { GoogleGenerativeAI } from '@google/generative-ai';
 import { createModuleLogger } from '../../infra/logger.js';
+import { getDayPartsInTz, formatDateInTz } from '../../infra/date-utils.js';
 
 const log = createModuleLogger('booking:intent');
 
@@ -39,8 +40,10 @@ The user was shown 3 date options:
 2. Day after tomorrow
 3. Other Date
 
-They may also type a date directly like "next Monday", "15/05", "friday", etc.
+They may also type a date directly in ANY format — conversational, formal, abbreviated, Hindi, Hinglish, etc.
 They may also want to cancel the booking flow.
+
+Today's date is: ${(() => { const p = getDayPartsInTz(new Date(), 'Asia/Kolkata'); return `${String(p.day).padStart(2,'0')}/${String(p.month).padStart(2,'0')}/${p.year}`; })()}
 
 Parse the user's message and respond with EXACTLY one line in this format:
 ACTION:VALUE
@@ -49,9 +52,11 @@ Where ACTION is one of:
 - select_option:1 (if they pick option 1 / tomorrow / first one / pehla)
 - select_option:2 (if they pick option 2 / day after / second / doosra)
 - select_option:3 (if they pick option 3 / other / different / koi aur)
-- provide_date:THEIR_DATE_TEXT (if they typed a specific date like "next monday", "15 may", "friday")
+- provide_date:DD/MM/YYYY (if they typed a specific date — ALWAYS convert to DD/MM/YYYY format)
 - cancel_flow (if they want to stop/exit/cancel the booking)
 - unknown (if you cannot determine intent)
+
+IMPORTANT: For provide_date, ALWAYS convert the date to DD/MM/YYYY format. Never return raw text.
 
 Examples:
 "1" → select_option:1
@@ -60,8 +65,11 @@ Examples:
 "tomorrow" → select_option:1
 "the second one" → select_option:2
 "other" → select_option:3
-"next friday" → provide_date:next friday
-"15/05" → provide_date:15/05
+"next friday" → provide_date:16/05/2026
+"15/05" → provide_date:15/05/2026
+"how about 13th may" → provide_date:13/05/2026
+"may 20" → provide_date:20/05/2026
+"agla somvaar" → provide_date:12/05/2026
 "nahi chahiye" → cancel_flow
 "never mind" → cancel_flow`,
 
@@ -171,4 +179,37 @@ function parseResponse(response: string, raw: string): ParsedBookingIntent {
   }
 
   return { action: 'unknown', raw };
+}
+
+/**
+ * Last-resort AI date extraction.
+ * When deterministic parser AND intent parser both fail,
+ * ask AI directly: "what date does this text refer to?"
+ * Returns DD/MM/YYYY or null.
+ */
+export async function extractDateWithAI(text: string): Promise<string | null> {
+  try {
+    const p = getDayPartsInTz(new Date(), 'Asia/Kolkata');
+    const today = `${String(p.day).padStart(2,'0')}/${String(p.month).padStart(2,'0')}/${p.year}`;
+    const prompt = `Today is ${today}.
+Extract the date from this text and return ONLY the date in DD/MM/YYYY format.
+If no date can be determined, return "NONE".
+
+Text: "${text}"
+
+Respond with ONLY DD/MM/YYYY or NONE, nothing else.`;
+
+    const result = await getModel().generateContent(prompt);
+    const response = result.response.text().trim();
+
+    log.debug({ text, extracted: response }, 'AI date extraction');
+
+    if (response === 'NONE' || !response.match(/^\d{1,2}\/\d{1,2}\/\d{4}$/)) {
+      return null;
+    }
+    return response;
+  } catch (err: any) {
+    log.warn({ text, error: err.message }, 'AI date extraction failed');
+    return null;
+  }
 }

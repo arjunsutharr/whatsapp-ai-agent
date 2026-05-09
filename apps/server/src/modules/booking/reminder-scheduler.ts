@@ -60,7 +60,7 @@ export async function scheduleReminders(appointmentId: string): Promise<void> {
     if (scheduledFor.getTime() > now + ROLLING_WINDOW_MS) continue;
 
     // Idempotency key
-    const idempotencyKey = `${appointmentId}:${config.type}`;
+    const idempotencyKey = `${appointmentId}_${config.type}`;
 
     // Check if already scheduled
     const existing = await prisma.appointmentReminder.findFirst({

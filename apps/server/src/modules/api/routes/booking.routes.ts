@@ -14,6 +14,7 @@ import { getCalendarSyncQueue } from '../../booking/queues.js';
 import { scheduleReminders, cancelReminders } from '../../booking/reminder-scheduler.js';
 import { getRedis } from '../../../infra/service-registry.js';
 import { createModuleLogger } from '../../../infra/logger.js';
+import { parseDateInTz, addDaysInTz } from '../../../infra/date-utils.js';
 
 const log = createModuleLogger('api:booking');
 const router = Router();
@@ -33,7 +34,7 @@ router.get('/slots', async (req, res) => {
       return;
     }
 
-    const parsedDate = new Date(date + 'T00:00:00');
+    const parsedDate = parseDateInTz(date, timezone);
     if (isNaN(parsedDate.getTime())) {
       res.status(400).json({ success: false, error: 'Invalid date format' });
       return;
@@ -42,10 +43,8 @@ router.get('/slots', async (req, res) => {
     // Fetch Google Calendar events for conflict checking (best-effort)
     let googleEvents: { start: Date; end: Date }[] = [];
     try {
-      const dayStart = new Date(parsedDate);
-      const dayEnd = new Date(parsedDate);
-      dayEnd.setDate(dayEnd.getDate() + 1);
-      googleEvents = await gcal.getCalendarEvents(dayStart, dayEnd);
+      const dayEnd = addDaysInTz(parsedDate, 1, timezone);
+      googleEvents = await gcal.getCalendarEvents(parsedDate, dayEnd);
     } catch { /* proceed without */ }
 
     const slots = await engine.getAvailableSlots(parsedDate, timezone, googleEvents);
@@ -220,7 +219,20 @@ router.post('/appointments/:id/reschedule', async (req, res) => {
     try {
       await scheduleReminders(result.appointment.id);
       const calendarQueue = getCalendarSyncQueue();
-      await calendarQueue.add('sync', { action: 'CREATE', appointmentId: result.appointment.id });
+      if (result.appointment.googleEventId) {
+        await calendarQueue.add('sync', {
+          action: 'UPDATE',
+          appointmentId: result.appointment.id,
+          googleEventId: result.appointment.googleEventId,
+          data: {
+            startTimeUtc: new Date(newStartTimeUtc),
+            endTimeUtc: new Date(newEndTimeUtc),
+            customerName: result.appointment.customerName,
+          },
+        });
+      } else {
+        await calendarQueue.add('sync', { action: 'CREATE', appointmentId: result.appointment.id });
+      }
     } catch { /* non-critical */ }
 
     res.json({ success: true, data: result.appointment });

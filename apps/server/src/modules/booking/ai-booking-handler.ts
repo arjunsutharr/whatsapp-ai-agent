@@ -12,7 +12,7 @@
  */
 
 import type Redis from 'ioredis';
-import { prisma } from '@repo/database';
+import { prisma, AppointmentStatus } from '@repo/database';
 import * as engine from './scheduling-engine.js';
 import { parseNaturalDate } from './date-parser.js';
 import * as gcal from './google-calendar.js';
@@ -23,6 +23,17 @@ import { reserveSlot, releaseReservation } from './scheduling-engine.js';
 import type { BookingConversationState, TimeSlot, BookingResponse } from './types.js';
 import { parseBookingIntent } from './booking-intent-parser.js';
 import { createModuleLogger } from '../../infra/logger.js';
+import {
+  formatDateInTz,
+  parseDateInTz,
+  getDayPartsInTz,
+  addDaysInTz,
+  startOfDayInTz,
+  isDateInPast,
+  formatDisplayDateInTz,
+  formatTimeInTz,
+  getTimePartsInTz,
+} from '../../infra/date-utils.js';
 
 const log = createModuleLogger('booking:ai-handler');
 
@@ -46,6 +57,33 @@ async function clearState(redis: Redis, chatId: string): Promise<void> {
   await redis.del(`${BOOKING_STATE_PREFIX}${chatId}`);
 }
 
+/** Resolve Contact identity from a Chat — returns contactId and human-friendly displayPhone */
+async function resolveContactForChat(chatId: string, phoneNumber: string): Promise<{ contactId: string | null; displayPhone: string }> {
+  try {
+    const chat = await prisma.chat.findUnique({ where: { id: chatId } });
+    if (chat?.contactId) {
+      const { IdentityService } = await import('../identity/identity-service.js');
+      const svc = new IdentityService();
+      const display = await svc.getDisplayPhone(chat.contactId);
+      return { contactId: chat.contactId, displayPhone: display };
+    }
+    if (chat?.resolvedPhoneNumber) {
+      return { contactId: null, displayPhone: chat.resolvedPhoneNumber };
+    }
+  } catch { /* fall through */ }
+  return { contactId: null, displayPhone: phoneNumber.replace(/\D/g, '') };
+}
+
+/** Validate a customer name — must be 2+ alpha chars, not just dots/numbers/symbols */
+function isValidName(name: string | null | undefined): boolean {
+  if (!name) return false;
+  const cleaned = name.trim();
+  if (cleaned.length < 2) return false;
+  if (/^\d+$/.test(cleaned)) return false;
+  if (/^[^a-zA-Z\u0900-\u097F]+$/.test(cleaned)) return false; // Only symbols/dots
+  return true;
+}
+
 // ============================
 // Main Handler
 // ============================
@@ -65,24 +103,48 @@ export async function handleBookingMessage(
     return { type: 'text', text: 'Appointment booking is currently unavailable. Please try again later.' };
   }
 
-  // Cancel intent at any point
-  if (/\b(cancel|nevermind|never mind|nahi|nahi chahiye|chhodo|leave it)\b/.test(lowered)) {
-    const state = await getState(redis, chatId);
-    if (state?.reservationKey) {
-      await releaseReservation(redis, state.reservationKey);
-    }
-    await clearState(redis, chatId);
+  // ALWAYS load state first — routing depends on whether a flow is active
+  let state = await getState(redis, chatId);
 
-    // Check if they want to cancel an existing appointment
-    if (/\b(cancel.*appointment|appointment.*cancel|booking.*cancel|cancel.*booking)\b/.test(lowered)) {
+  // ============================
+  // Cancel intent routing (context-dependent)
+  // ============================
+  const isCancelIntent = /\b(cancel|nevermind|never mind|nahi|nahi chahiye|chhodo|leave it)\b/.test(lowered);
+
+  if (isCancelIntent) {
+    // If there's an active booking FLOW (mid-conversation), cancel the flow
+    if (state && state.step !== 'EXISTING_APPOINTMENT') {
+      if (state.reservationKey) await releaseReservation(redis, state.reservationKey);
+      await clearState(redis, chatId);
+
+      // But if they specifically said "cancel [it/that/appointment]", handle that too
+      if (/\b(cancel\s*(it|that|this|those|them|karo|kar\s*do|appointment|booking)(\s+too)?|appointment\s*cancel|booking\s*cancel|hata\s*do)\b/.test(lowered)) {
+        return handleCancelRequest(chatId, phoneNumber, redis);
+      }
+
+      return { type: 'text', text: 'No problem! Let me know if you need anything else. 🙏' };
+    }
+
+    // No active flow OR in EXISTING_APPOINTMENT state — treat as appointment cancel
+    if (!state || state.step === 'EXISTING_APPOINTMENT') {
+      await clearState(redis, chatId);
       return handleCancelRequest(chatId, phoneNumber, redis);
     }
-
-    return { type: 'text', text: 'No problem! Let me know if you need anything else. 🙏' };
   }
 
-  // Get or initialize state
-  let state = await getState(redis, chatId);
+  // ============================
+  // EXISTING_APPOINTMENT state — handle follow-up after "you already have an appointment"
+  // ============================
+  if (state?.step === 'EXISTING_APPOINTMENT') {
+    await clearState(redis, chatId);
+
+    if (/\b(reschedule|change|different|time)\b/.test(lowered)) {
+      return handleRescheduleStart(chatId, phoneNumber, redis);
+    }
+
+    // Any other message — fall through to normal AI
+    return null as any;
+  }
 
   // If user sends a greeting or unrelated message while in a booking flow, exit booking
   if (state && /^(hi|hello|hey|hii|hiii|namaste|namaskar|hola|good morning|good afternoon|good evening|thanks|thank you|ok|okay|bye|tata)$/i.test(lowered)) {
@@ -93,8 +155,8 @@ export async function handleBookingMessage(
     return null as any; // Signal pipeline to fall through to normal AI
   }
 
-  // Check for cancel existing appointment
-  if (!state && /\b(cancel.*appointment|appointment.*cancel|booking.*cancel|cancel.*booking|mera appointment cancel)\b/.test(lowered)) {
+  // Check for cancel existing appointment (no active flow)
+  if (!state && /\b(cancel\s*(it|that|this|those|them|karo|kar\s*do|appointment|booking)(\s+too)?|appointment\s*cancel|booking\s*cancel|mera\s*appointment\s*cancel|hata\s*do|cancel\s*kar\s*dijiye)\b/.test(lowered)) {
     return handleCancelRequest(chatId, phoneNumber, redis);
   }
 
@@ -105,26 +167,88 @@ export async function handleBookingMessage(
 
   // Check for view appointments
   if (!state && /\b(my appointment|mera appointment|my booking|appointments|upcoming)\b/.test(lowered)) {
-    return handleViewAppointments(phoneNumber);
+    return handleViewAppointments(chatId, phoneNumber);
   }
 
   if (!state) {
-    // Fresh booking flow
-    state = { step: 'ASK_DATE', customerName: customerName || undefined };
+    // Check if user already has an active booking (using Contact identity)
+    const maxActive = settings?.maxActivePerUser || 1;
+    let activeBookings: any[] = [];
+
+    try {
+      const chatRecord = await prisma.chat.findUnique({ where: { id: chatId } });
+
+      if (chatRecord?.contactId) {
+        // Primary: search by contactId (reliable — no LID/phone mismatch)
+        activeBookings = await prisma.appointment.findMany({
+          where: {
+            contactId: chatRecord.contactId,
+            status: { in: [AppointmentStatus.PENDING, AppointmentStatus.CONFIRMED] },
+            endTimeUtc: { gt: new Date() },
+          },
+          orderBy: { startTimeUtc: 'asc' },
+          take: 1,
+        });
+      }
+
+      // Fallback: search by phone (backward compat for old bookings without contactId)
+      if (activeBookings.length === 0) {
+        let realPhone = phoneNumber.replace(/\D/g, '');
+        if (chatRecord?.resolvedPhoneNumber) {
+          realPhone = chatRecord.resolvedPhoneNumber;
+        } else if (chatRecord?.remoteJid?.endsWith('@s.whatsapp.net')) {
+          realPhone = chatRecord.remoteJid.split('@')[0];
+        }
+
+        const phonesToCheck = [realPhone];
+        if (realPhone !== phoneNumber.replace(/\D/g, '')) {
+          phonesToCheck.push(phoneNumber.replace(/\D/g, ''));
+        }
+
+        activeBookings = await prisma.appointment.findMany({
+          where: {
+            phoneNumber: { in: phonesToCheck },
+            status: { in: [AppointmentStatus.PENDING, AppointmentStatus.CONFIRMED] },
+            endTimeUtc: { gt: new Date() },
+          },
+          orderBy: { startTimeUtc: 'asc' },
+          take: 1,
+        });
+      }
+    } catch { /* proceed without existing booking check */ }
+
+    if (activeBookings.length >= maxActive) {
+      const existing = activeBookings[0];
+      const tz = settings?.businessTimezone || 'Asia/Kolkata';
+
+      // Set state so the NEXT message is handled in context
+      await setState(redis, chatId, { step: 'EXISTING_APPOINTMENT' } as BookingConversationState);
+
+      return {
+        type: 'text',
+        text: `You already have an active appointment:\n\n📅 *${formatDate(existing.startTimeUtc, tz)}*\n🕐 *${formatTime(existing.startTimeUtc, tz)} - ${formatTime(existing.endTimeUtc, tz)}*\n📋 ID: *${existing.shortId || existing.id.slice(-6).toUpperCase()}*\n\nYou can:\n• Type *"reschedule"* to change the time\n• Type *"cancel it"* to cancel\n• Book a new one after cancelling`,
+      };
+    }
+
+    // Fresh booking flow — never pre-fill name from WhatsApp push name
+    // Always ask the user to provide their name during the booking
+    state = { step: 'ASK_DATE', customerName: undefined };
     await setState(redis, chatId, state);
 
-    // Compute quick-date buttons
-    const today = new Date();
-    const tomorrow = new Date(today); tomorrow.setDate(today.getDate() + 1);
-    const dayAfter = new Date(today); dayAfter.setDate(today.getDate() + 2);
-    const dayNames = ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];
+    // Compute quick-date buttons using business timezone
+    const tz = settings?.businessTimezone || 'Asia/Kolkata';
+    const now = new Date();
+    const tomorrowDate = addDaysInTz(now, 1, tz);
+    const dayAfterDate = addDaysInTz(now, 2, tz);
+    const tomorrowParts = getDayPartsInTz(tomorrowDate, tz);
+    const dayAfterParts = getDayPartsInTz(dayAfterDate, tz);
 
     return {
       type: 'buttons',
       body: '📅 I\'d love to help you book an appointment!\n\nPick a date or type your preferred date:',
       buttons: [
-        { id: 'tomorrow', text: `Tomorrow (${dayNames[tomorrow.getDay()]})` },
-        { id: 'day_after', text: `${dayNames[dayAfter.getDay()]} (${dayAfter.getDate()}/${dayAfter.getMonth()+1})` },
+        { id: 'tomorrow', text: `Tomorrow (${tomorrowParts.dayName})` },
+        { id: 'day_after', text: `${dayAfterParts.dayName} (${dayAfterParts.day}/${dayAfterParts.month})` },
         { id: 'other_date', text: 'Other Date' },
       ],
       footer: 'You can also type: next Monday, 15/05, etc.',
@@ -134,7 +258,7 @@ export async function handleBookingMessage(
   // Route based on step
   switch (state.step) {
     case 'ASK_DATE':
-      return handleDateSelection(chatId, text, state, redis, settings?.businessTimezone || 'Asia/Kolkata');
+      return handleDateSelection(chatId, text, state, redis, settings?.businessTimezone || 'Asia/Kolkata', settings);
 
     case 'ASK_TIME':
       return handleTimeSelection(chatId, phoneNumber, text, state, redis, customerName);
@@ -167,6 +291,7 @@ async function handleDateSelection(
   state: BookingConversationState,
   redis: Redis,
   timezone: string,
+  bookingSettings?: any,
 ): Promise<BookingResponse> {
   const trimmed = text.trim().toLowerCase();
 
@@ -175,8 +300,9 @@ async function handleDateSelection(
   if (trimmed === '1' || trimmed === 'tomorrow') {
     dateText = 'tomorrow';
   } else if (trimmed === '2') {
-    const d = new Date(); d.setDate(d.getDate() + 2);
-    dateText = `${d.getDate()}/${d.getMonth()+1}/${d.getFullYear()}`;
+    const d = addDaysInTz(new Date(), 2, timezone);
+    const parts = getDayPartsInTz(d, timezone);
+    dateText = `${parts.day}/${parts.month}/${parts.year}`;
   } else if (trimmed === '3' || trimmed === 'other' || trimmed === 'other date') {
     return { type: 'text', text: 'Please type your preferred date.\n\nExamples: "next Monday", "15/05", "this Friday"' };
   }
@@ -194,8 +320,9 @@ async function handleDateSelection(
     if (intent.action === 'select_option') {
       if (intent.value === '1') dateText = 'tomorrow';
       else if (intent.value === '2') {
-        const d = new Date(); d.setDate(d.getDate() + 2);
-        dateText = `${d.getDate()}/${d.getMonth()+1}/${d.getFullYear()}`;
+        const d = addDaysInTz(new Date(), 2, timezone);
+        const parts = getDayPartsInTz(d, timezone);
+        dateText = `${parts.day}/${parts.month}/${parts.year}`;
       } else if (intent.value === '3') {
         return { type: 'text', text: 'Please type your preferred date.\n\nExamples: "next Monday", "15/05", "this Friday"' };
       }
@@ -207,30 +334,26 @@ async function handleDateSelection(
     if (!dateText) dateText = text;
   }
 
-  const parsed = parseNaturalDate(dateText);
+  const parsed = parseNaturalDate(dateText, timezone);
 
   if (!parsed.date) {
     return { type: 'text', text: 'I couldn\'t understand that date. Could you try again?\n\nExamples: "tomorrow", "next Monday", "20/05/2026"' };
   }
 
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  if (parsed.date < today) {
+  if (isDateInPast(parsed.date, timezone)) {
     return { type: 'text', text: 'That date is in the past. Please choose a future date.' };
   }
 
-  const settings = await prisma.bookingSettings.findUnique({ where: { id: 'default' } });
+  const settings = bookingSettings || await prisma.bookingSettings.findUnique({ where: { id: 'default' } });
   const maxDays = settings?.maxDaysAhead || 30;
-  const maxDate = new Date(today);
-  maxDate.setDate(maxDate.getDate() + maxDays);
+  const maxDate = addDaysInTz(new Date(), maxDays, timezone);
   if (parsed.date > maxDate) {
     return { type: 'text', text: `We can only accept bookings up to ${maxDays} days ahead. Please choose an earlier date.` };
   }
 
   let googleEvents: { start: Date; end: Date }[] = [];
   try {
-    const dayEnd = new Date(parsed.date);
-    dayEnd.setDate(dayEnd.getDate() + 1);
+    const dayEnd = addDaysInTz(parsed.date, 1, timezone);
     googleEvents = await gcal.getCalendarEvents(parsed.date, dayEnd);
   } catch { /* proceed without */ }
 
@@ -246,7 +369,7 @@ async function handleDateSelection(
     const preferred = findClosestSlot(available, parsed.timePreference, timezone);
     if (preferred) {
       state.step = 'CONFIRM';
-      state.preferredDate = parsed.date.toISOString().split('T')[0];
+      state.preferredDate = formatDateInTz(parsed.date, timezone);
       state.selectedSlot = { start: preferred.start.toISOString(), end: preferred.end.toISOString() };
       await setState(redis, chatId, state);
 
@@ -264,7 +387,7 @@ async function handleDateSelection(
 
   // Show slots as list message
   state.step = 'ASK_TIME';
-  state.preferredDate = parsed.date.toISOString().split('T')[0];
+  state.preferredDate = formatDateInTz(parsed.date, timezone);
   await setState(redis, chatId, state);
 
   const slotRows = available.slice(0, 10).map((s, i) => ({
@@ -298,12 +421,11 @@ async function handleTimeSelection(
 
   const settings = await prisma.bookingSettings.findUnique({ where: { id: 'default' } });
   const timezone = settings?.businessTimezone || 'Asia/Kolkata';
-  const dateObj = new Date(state.preferredDate + 'T00:00:00');
+  const dateObj = parseDateInTz(state.preferredDate, timezone);
 
   let googleEvents: { start: Date; end: Date }[] = [];
   try {
-    const dayEnd = new Date(dateObj);
-    dayEnd.setDate(dayEnd.getDate() + 1);
+    const dayEnd = addDaysInTz(dateObj, 1, timezone);
     googleEvents = await gcal.getCalendarEvents(dateObj, dayEnd);
   } catch { /* proceed without */ }
 
@@ -322,6 +444,35 @@ async function handleTimeSelection(
     num = plainNum;
   }
 
+  // If not a simple number, check for "show all slots" / "show other" patterns
+  const showAllPattern = /\b(show|dekha|dikhao|dikha|batao|all|sab|other|aur|sabhi|more).*(slot|time|option|available|opening)\b|\b(slot|time|option|available).*(show|dekha|dikhao|dikha|batao|all|sab|other|aur|sabhi|more)\b/i;
+  if (isNaN(num) && showAllPattern.test(text)) {
+    // Re-display the full slot list
+    const slotRows = available.slice(0, 10).map((s, i) => ({
+      id: `slot_${i + 1}`,
+      title: `${formatTime(s.start, timezone)} - ${formatTime(s.end, timezone)}`,
+      description: `Slot ${i + 1}`,
+    }));
+
+    return {
+      type: 'list',
+      body: `📅 Here are all available slots on *${formatDate(dateObj, timezone)}*\n\nSelect a time slot:`,
+      buttonText: '🕐 View Slots',
+      sections: [{ title: 'Available Slots', rows: slotRows }],
+      footer: available.length > 10 ? `${available.length - 10} more slots available` : undefined,
+    };
+  }
+
+  // Fast path: "different date" / "another day" patterns
+  const changeDatePattern = /\b(different|another|other|change|dusri|alag)\s*(date|day|din|tarikh)\b/i;
+  if (isNaN(num) && changeDatePattern.test(text)) {
+    state.step = 'ASK_DATE';
+    state.preferredDate = undefined;
+    state.selectedSlot = undefined;
+    await setState(redis, chatId, state);
+    return { type: 'text', text: 'Sure! What date would you like instead?\n\nExamples: "tomorrow", "next Monday", "15/05"' };
+  }
+
   // If not a simple number, use AI
   if (isNaN(num)) {
     const intent = await parseBookingIntent('ASK_TIME', text);
@@ -330,6 +481,32 @@ async function handleTimeSelection(
       if (state.reservationKey) await releaseReservation(redis, state.reservationKey);
       await clearState(redis, chatId);
       return null as any;
+    }
+
+    // AI detected "show all slots" intent
+    if (intent.action === 'show_slots') {
+      const slotRows = available.slice(0, 10).map((s, i) => ({
+        id: `slot_${i + 1}`,
+        title: `${formatTime(s.start, timezone)} - ${formatTime(s.end, timezone)}`,
+        description: `Slot ${i + 1}`,
+      }));
+
+      return {
+        type: 'list',
+        body: `📅 Here are all available slots on *${formatDate(dateObj, timezone)}*\n\nSelect a time slot:`,
+        buttonText: '🕐 View Slots',
+        sections: [{ title: 'Available Slots', rows: slotRows }],
+        footer: available.length > 10 ? `${available.length - 10} more slots available` : undefined,
+      };
+    }
+
+    // AI detected "change date" intent
+    if (intent.action === 'change_date') {
+      state.step = 'ASK_DATE';
+      state.preferredDate = undefined;
+      state.selectedSlot = undefined;
+      await setState(redis, chatId, state);
+      return { type: 'text', text: 'Sure! What date would you like instead?\n\nExamples: \"tomorrow\", \"next Monday\", \"15/05\"' };
     }
 
     if (intent.action === 'select_option' && intent.value) {
@@ -348,8 +525,8 @@ async function handleTimeSelection(
       }
     } catch { /* proceed without reservation */ }
 
-    // Ask for name if not already known
-    if (!customerName && !state.customerName) {
+    // Always ask for name if not already provided in this booking session
+    if (!isValidName(state.customerName)) {
       state.step = 'ASK_NAME';
       await setState(redis, chatId, state);
       return {
@@ -358,12 +535,12 @@ async function handleTimeSelection(
       };
     }
 
-    // Name already known — go to confirm
+    // Name already collected in this session — go to confirm
     state.step = 'CONFIRM';
     await setState(redis, chatId, state);
     return {
       type: 'buttons',
-      body: `You selected:\n\n📅 *${formatDate(dateObj, timezone)}*\n🕐 *${formatTime(selected.start, timezone)} - ${formatTime(selected.end, timezone)}*\n👤 *${customerName || state.customerName}*`,
+      body: `You selected:\n\n📅 *${formatDate(dateObj, timezone)}*\n🕐 *${formatTime(selected.start, timezone)} - ${formatTime(selected.end, timezone)}*\n👤 *${state.customerName}*`,
       buttons: [
         { id: 'yes', text: '✅ Confirm' },
         { id: 'no', text: '❌ Change Slot' },
@@ -380,7 +557,7 @@ async function handleTimeSelection(
     if (match) {
       state.selectedSlot = { start: match.start.toISOString(), end: match.end.toISOString() };
 
-      if (!customerName && !state.customerName) {
+      if (!isValidName(state.customerName)) {
         state.step = 'ASK_NAME';
         await setState(redis, chatId, state);
         return {
@@ -393,7 +570,7 @@ async function handleTimeSelection(
       await setState(redis, chatId, state);
       return {
         type: 'buttons',
-        body: `Closest available slot:\n\n📅 *${formatDate(dateObj, timezone)}*\n🕐 *${formatTime(match.start, timezone)} - ${formatTime(match.end, timezone)}*\n👤 *${customerName || state.customerName}*`,
+        body: `Closest available slot:\n\n📅 *${formatDate(dateObj, timezone)}*\n🕐 *${formatTime(match.start, timezone)} - ${formatTime(match.end, timezone)}*\n👤 *${state.customerName}*`,
         buttons: [
           { id: 'yes', text: '✅ Confirm' },
           { id: 'no', text: '❌ Change' },
@@ -414,8 +591,8 @@ async function handleNameCollection(
 ): Promise<BookingResponse> {
   const name = text.trim();
 
-  // Validate — name should be at least 2 chars and not a number
-  if (name.length < 2 || /^\d+$/.test(name)) {
+  // Validate using the shared helper
+  if (!isValidName(name)) {
     return { type: 'text', text: '✍️ Please enter a valid name (e.g., "Arjun", "Priya Sharma"):' };
   }
 
@@ -462,6 +639,8 @@ async function handleConfirmation(
     action = 'confirm';
   } else if (/^(2|no|n|nahi|naa|change|different|nope)$/i.test(lowered)) {
     action = 'deny';
+  } else if (/\b(show|dekha|dikhao|dikha|batao|all|sab|other|aur|sabhi|more).*(slot|time|option|available|opening)\b/i.test(lowered)) {
+    action = 'deny'; // "show other slots" → go back to slot list
   } else if (/^(cancel|nevermind|leave|exit|quit|chhodo)$/i.test(lowered)) {
     action = 'cancel_flow';
   }
@@ -485,19 +664,29 @@ async function handleConfirmation(
       return { type: 'text', text: 'Something went wrong. Let\'s start over — would you like to book an appointment?' };
     }
 
-    const name = customerName || state.customerName || 'Customer';
+    const name = state.customerName || 'Customer';
 
-    // Resolve real phone — chat.phoneNumber might be a WhatsApp LID
+    // Resolve phone through Contact identity
     let realPhone = phoneNumber.replace(/\D/g, '');
-    if (realPhone.length > 13) {
-      // Likely a LID — try to get the real number from chat record
-      try {
-        const chatRecord = await prisma.chat.findUnique({ where: { id: chatId } });
-        if (chatRecord?.remoteJid?.endsWith('@s.whatsapp.net')) {
-          realPhone = chatRecord.remoteJid.split('@')[0];
-        }
-      } catch { /* use what we have */ }
-    }
+    let displayPhone = realPhone;
+    let contactId: string | undefined;
+
+    try {
+      const chatRecord = await prisma.chat.findUnique({ where: { id: chatId } });
+      if (chatRecord?.contactId) {
+        contactId = chatRecord.contactId;
+        const { IdentityService } = await import('../identity/identity-service.js');
+        const identityService = new IdentityService();
+        realPhone = await identityService.getBestPhone(chatRecord.contactId);
+        displayPhone = await identityService.getDisplayPhone(chatRecord.contactId);
+      } else if (chatRecord?.resolvedPhoneNumber) {
+        realPhone = chatRecord.resolvedPhoneNumber;
+        displayPhone = realPhone;
+      } else if (chatRecord?.remoteJid?.endsWith('@s.whatsapp.net')) {
+        realPhone = chatRecord.remoteJid.split('@')[0];
+        displayPhone = realPhone;
+      }
+    } catch { /* use what we have */ }
 
     const result = await engine.createAppointment({
       customerName: name,
@@ -512,6 +701,16 @@ async function handleConfirmation(
       return { type: 'text', text: `❌ ${result.error}\n\nWould you like to try a different slot?` };
     }
 
+    // Link Appointment to Contact
+    if (contactId) {
+      try {
+        await prisma.appointment.update({
+          where: { id: result.appointment.id },
+          data: { contactId },
+        });
+      } catch { /* non-critical */ }
+    }
+
     try {
       const calendarQueue = getCalendarSyncQueue();
       await calendarQueue.add('sync', { action: 'CREATE', appointmentId: result.appointment.id });
@@ -519,6 +718,26 @@ async function handleConfirmation(
     try {
       await scheduleReminders(result.appointment.id);
     } catch { /* non-critical */ }
+
+    // Notify admin immediately
+    try {
+      const { getWhatsAppClient } = await import('../../infra/service-registry.js');
+      const waClient = getWhatsAppClient();
+      if (waClient && waClient.isReady()) {
+        const sock = waClient.getSocket();
+        const settingsForAdmin = await prisma.bookingSettings.findUnique({ where: { id: 'default' } });
+        const adminPhone = process.env.ADMIN_WHATSAPP_NUMBER || settingsForAdmin?.adminWhatsappNumber;
+        if (sock && adminPhone) {
+          let adminJid = adminPhone;
+          if (adminJid.length === 10 && /^\d+$/.test(adminJid)) adminJid = `91${adminJid}`;
+          const tz = settingsForAdmin?.businessTimezone || 'Asia/Kolkata';
+          const msg = `🚨 *New Booking Alert!*\n\n*${name}* just booked an appointment.\n\n📅 ${formatDate(new Date(state.selectedSlot!.start), tz)}\n🕐 ${formatTime(new Date(state.selectedSlot!.start), tz)} - ${formatTime(new Date(state.selectedSlot!.end), tz)}\n📞 ${displayPhone}\n📋 ID: ${result.appointment.shortId || result.appointment.id.slice(-6).toUpperCase()}`;
+          await sock.sendMessage(`${adminJid}@s.whatsapp.net`, { text: msg });
+        }
+      }
+    } catch (err) {
+      log.error({ err }, 'Failed to send admin notification');
+    }
 
     if (state.reservationKey) {
       await releaseReservation(redis, state.reservationKey);
@@ -534,7 +753,7 @@ async function handleConfirmation(
 
     return {
       type: 'text',
-      text: `✅ *Appointment Booked!*\n\n📅 ${formatDate(new Date(state.selectedSlot.start), timezone)}\n🕐 ${formatTime(new Date(state.selectedSlot.start), timezone)} - ${formatTime(new Date(state.selectedSlot.end), timezone)}\n📋 Booking ID: ${result.appointment.id.slice(-6).toUpperCase()}${statusMsg}\n\nYou'll receive a reminder before your appointment. 🙏`,
+      text: `✅ *Appointment Booked!*\n\n📅 ${formatDate(new Date(state.selectedSlot.start), timezone)}\n🕐 ${formatTime(new Date(state.selectedSlot.start), timezone)} - ${formatTime(new Date(state.selectedSlot.end), timezone)}\n📋 Booking ID: ${result.appointment.shortId || result.appointment.id.slice(-6).toUpperCase()}${statusMsg}\n\nYou'll receive a reminder before your appointment. 🙏`,
     };
   }
 
@@ -546,7 +765,42 @@ async function handleConfirmation(
     state.selectedSlot = undefined;
     state.reservationKey = undefined;
     await setState(redis, chatId, state);
-    return { type: 'text', text: 'No problem! Please choose a different slot or say "different date" to pick another day.' };
+
+    // Re-show the full slot list instead of a vague message
+    if (state.preferredDate) {
+      try {
+        const settings = await prisma.bookingSettings.findUnique({ where: { id: 'default' } });
+        const tz = settings?.businessTimezone || 'Asia/Kolkata';
+        const dateObj = parseDateInTz(state.preferredDate, tz);
+
+        let googleEvents: { start: Date; end: Date }[] = [];
+        try {
+          const dayEnd = addDaysInTz(dateObj, 1, tz);
+          googleEvents = await gcal.getCalendarEvents(dateObj, dayEnd);
+        } catch { /* proceed without */ }
+
+        const slots = await engine.getAvailableSlots(dateObj, tz, googleEvents);
+        const available = slots.filter(s => s.available);
+
+        if (available.length > 0) {
+          const slotRows = available.slice(0, 10).map((s, i) => ({
+            id: `slot_${i + 1}`,
+            title: `${formatTime(s.start, tz)} - ${formatTime(s.end, tz)}`,
+            description: `Slot ${i + 1}`,
+          }));
+
+          return {
+            type: 'list',
+            body: `No problem! Here are all available slots on *${formatDate(dateObj, tz)}*:\n\nPick a different slot, or say "different date" to change the day.`,
+            buttonText: '🕐 View All Slots',
+            sections: [{ title: 'Available Slots', rows: slotRows }],
+            footer: available.length > 10 ? `${available.length - 10} more slots available` : undefined,
+          };
+        }
+      } catch { /* fall through to text fallback */ }
+    }
+
+    return { type: 'text', text: 'No problem! Please type a time (e.g., "3 PM") or say "different date" to pick another day.' };
   }
 
   return {
@@ -568,7 +822,9 @@ async function handleCancelRequest(
   phoneNumber: string,
   redis: Redis,
 ): Promise<BookingResponse> {
-  const appointments = await engine.getCustomerAppointments(phoneNumber.replace(/\D/g, ''));
+  // Resolve contact for reliable appointment lookup
+  const { contactId, displayPhone } = await resolveContactForChat(chatId, phoneNumber);
+  const appointments = await engine.getCustomerAppointmentsByContact(contactId, phoneNumber.replace(/\D/g, ''));
   if (appointments.length === 0) {
     return { type: 'text', text: 'You don\'t have any upcoming appointments to cancel.' };
   }
@@ -581,6 +837,25 @@ async function handleCancelRequest(
     const result = await engine.cancelAppointment(apt.id, 'customer');
     if (result.success) {
       await cancelReminders(apt.id);
+      
+      // Notify admin of cancellation
+      try {
+        const { getWhatsAppClient } = await import('../../infra/service-registry.js');
+        const waClient = getWhatsAppClient();
+        if (waClient && waClient.isReady()) {
+          const sock = waClient.getSocket();
+          const adminPhone = process.env.ADMIN_WHATSAPP_NUMBER || settings?.adminWhatsappNumber;
+          if (sock && adminPhone) {
+            let adminJid = adminPhone;
+            if (adminJid.length === 10 && /^\d+$/.test(adminJid)) adminJid = `91${adminJid}`;
+            const msg = `🚨 *Cancellation Alert!*\n\nAn appointment was cancelled by the customer.\n\n📅 ${formatDate(apt.startTimeUtc, tz)}\n🕐 ${formatTime(apt.startTimeUtc, tz)}\n📞 ${displayPhone}\n📋 ID: ${apt.shortId || apt.id.slice(-6).toUpperCase()}`;
+            await sock.sendMessage(`${adminJid}@s.whatsapp.net`, { text: msg });
+          }
+        }
+      } catch (err) {
+        log.error({ err }, 'Failed to send admin cancellation notification');
+      }
+
       return { type: 'text', text: `Your appointment on ${formatDate(apt.startTimeUtc, tz)} at ${formatTime(apt.startTimeUtc, tz)} has been cancelled. ✅` };
     }
     return { type: 'text', text: `Unable to cancel: ${result.error}` };
@@ -596,6 +871,25 @@ async function handleCancelRequest(
   const result = await engine.cancelAppointment(apt.id, 'customer');
   if (result.success) {
     await cancelReminders(apt.id);
+
+    // Notify admin of cancellation
+    try {
+      const { getWhatsAppClient } = await import('../../infra/service-registry.js');
+      const waClient = getWhatsAppClient();
+      if (waClient && waClient.isReady()) {
+        const sock = waClient.getSocket();
+        const adminPhone = process.env.ADMIN_WHATSAPP_NUMBER || settings?.adminWhatsappNumber;
+        if (sock && adminPhone) {
+          let adminJid = adminPhone;
+          if (adminJid.length === 10 && /^\d+$/.test(adminJid)) adminJid = `91${adminJid}`;
+          const msg = `🚨 *Cancellation Alert!*\n\nAn appointment was cancelled by the customer.\n\n📅 ${formatDate(apt.startTimeUtc, tz)}\n🕐 ${formatTime(apt.startTimeUtc, tz)}\n📞 ${displayPhone}\n📋 ID: ${apt.shortId || apt.id.slice(-6).toUpperCase()}`;
+          await sock.sendMessage(`${adminJid}@s.whatsapp.net`, { text: msg });
+        }
+      }
+    } catch (err) {
+      log.error({ err }, 'Failed to send admin cancellation notification');
+    }
+
     return { type: 'text', text: `Your next appointment on ${formatDate(apt.startTimeUtc, tz)} at ${formatTime(apt.startTimeUtc, tz)} has been cancelled. ✅\n\nYou have ${appointments.length - 1} other appointment(s):\n${list.split('\n').slice(1).join('\n')}` };
   }
   return { type: 'text', text: `Unable to cancel: ${result.error}` };
@@ -606,7 +900,8 @@ async function handleRescheduleStart(
   phoneNumber: string,
   redis: Redis,
 ): Promise<BookingResponse> {
-  const appointments = await engine.getCustomerAppointments(phoneNumber.replace(/\D/g, ''));
+  const { contactId } = await resolveContactForChat(chatId, phoneNumber);
+  const appointments = await engine.getCustomerAppointmentsByContact(contactId, phoneNumber.replace(/\D/g, ''));
   if (appointments.length === 0) {
     return { type: 'text', text: 'You don\'t have any upcoming appointments to reschedule.' };
   }
@@ -621,7 +916,22 @@ async function handleRescheduleStart(
   };
   await setState(redis, chatId, state);
 
-  return { type: 'text', text: `Let's reschedule your appointment on ${formatDate(apt.startTimeUtc, tz)} at ${formatTime(apt.startTimeUtc, tz)}.\n\nWhat new date would you prefer?` };
+  const now = new Date();
+  const tomorrowDate = addDaysInTz(now, 1, tz);
+  const dayAfterDate = addDaysInTz(now, 2, tz);
+  const tomorrowParts = getDayPartsInTz(tomorrowDate, tz);
+  const dayAfterParts = getDayPartsInTz(dayAfterDate, tz);
+
+  return {
+    type: 'buttons',
+    body: `Let's reschedule your appointment on ${formatDate(apt.startTimeUtc, tz)} at ${formatTime(apt.startTimeUtc, tz)}.\n\nPick a new date or type your preferred date:`,
+    buttons: [
+      { id: 'tomorrow', text: `Tomorrow (${tomorrowParts.dayName})` },
+      { id: 'day_after', text: `${dayAfterParts.dayName} (${dayAfterParts.day}/${dayAfterParts.month})` },
+      { id: 'other_date', text: 'Other Date' },
+    ],
+    footer: 'You can also type: next Monday, 15/05, etc.',
+  };
 }
 
 async function handleRescheduleDateSelection(
@@ -631,15 +941,79 @@ async function handleRescheduleDateSelection(
   redis: Redis,
   timezone: string,
 ): Promise<BookingResponse> {
-  const parsed = parseNaturalDate(text);
+  const trimmed = text.trim().toLowerCase();
+
+  // Handle non-date inputs gracefully
+  if (/^(yes|y|ha|haan|ok|sure|ji|theek|done|confirm)$/i.test(trimmed)) {
+    return {
+      type: 'text',
+      text: 'Please pick a new date for your appointment.\n\nExamples: "tomorrow", "next Monday", "15/05"',
+    };
+  }
+
+  // Cancel flow
+  if (/^(cancel|nevermind|never mind|no|n|nahi|leave|exit|quit|chhodo)$/i.test(trimmed)) {
+    await clearState(redis, chatId);
+    return { type: 'text', text: 'No problem! Your appointment stays as is. 🙏' };
+  }
+
+  // Fast deterministic path for button picks
+  let dateText: string | null = null;
+  if (trimmed === '1' || trimmed === 'tomorrow') {
+    dateText = 'tomorrow';
+  } else if (trimmed === '2') {
+    const d = addDaysInTz(new Date(), 2, timezone);
+    const parts = getDayPartsInTz(d, timezone);
+    dateText = `${parts.day}/${parts.month}/${parts.year}`;
+  } else if (trimmed === '3' || trimmed === 'other' || trimmed === 'other date') {
+    return { type: 'text', text: 'Please type your preferred date.\n\nExamples: "next Monday", "15/05", "this Friday"' };
+  }
+
+  // If not a simple pick, try AI intent parsing
+  if (!dateText) {
+    const intent = await parseBookingIntent('ASK_DATE', text);
+
+    if (intent.action === 'cancel_flow') {
+      await clearState(redis, chatId);
+      return { type: 'text', text: 'No problem! Your appointment stays as is. 🙏' };
+    }
+
+    if (intent.action === 'select_option') {
+      if (intent.value === '1') dateText = 'tomorrow';
+      else if (intent.value === '2') {
+        const d = addDaysInTz(new Date(), 2, timezone);
+        const parts = getDayPartsInTz(d, timezone);
+        dateText = `${parts.day}/${parts.month}/${parts.year}`;
+      } else if (intent.value === '3') {
+        return { type: 'text', text: 'Please type your preferred date.\n\nExamples: "next Monday", "15/05", "this Friday"' };
+      }
+    } else if (intent.action === 'provide_date' && intent.value) {
+      dateText = intent.value;
+    }
+
+    // Final fallback — try raw text directly
+    if (!dateText) dateText = text;
+  }
+
+  const parsed = parseNaturalDate(dateText, timezone);
   if (!parsed.date) {
-    return { type: 'text', text: 'I couldn\'t understand that date. Please try again (e.g., "tomorrow", "next Monday").' };
+    return { type: 'text', text: 'I couldn\'t understand that date. Please try again.\n\nExamples: "tomorrow", "next Monday", "20/05/2026"' };
+  }
+
+  if (isDateInPast(parsed.date, timezone)) {
+    return { type: 'text', text: 'That date is in the past. Please choose a future date.' };
+  }
+
+  const settings = await prisma.bookingSettings.findUnique({ where: { id: 'default' } });
+  const maxDays = settings?.maxDaysAhead || 30;
+  const maxDate = addDaysInTz(new Date(), maxDays, timezone);
+  if (parsed.date > maxDate) {
+    return { type: 'text', text: `We can only accept bookings up to ${maxDays} days ahead. Please choose an earlier date.` };
   }
 
   let googleEvents: { start: Date; end: Date }[] = [];
   try {
-    const dayEnd = new Date(parsed.date);
-    dayEnd.setDate(dayEnd.getDate() + 1);
+    const dayEnd = addDaysInTz(parsed.date, 1, timezone);
     googleEvents = await gcal.getCalendarEvents(parsed.date, dayEnd);
   } catch { /* proceed */ }
 
@@ -650,8 +1024,21 @@ async function handleRescheduleDateSelection(
     return { type: 'text', text: `No slots available on ${formatDate(parsed.date, timezone)}. Try another date?` };
   }
 
+  // If time preference provided, auto-select closest
+  if (parsed.timePreference) {
+    const preferred = findClosestSlot(available, parsed.timePreference, timezone);
+    if (preferred) {
+      state.step = 'RESCHEDULE_TIME';
+      state.preferredDate = formatDateInTz(parsed.date, timezone);
+      state.selectedSlot = { start: preferred.start.toISOString(), end: preferred.end.toISOString() };
+      await setState(redis, chatId, state);
+
+      // Auto-proceed to reschedule with the closest slot
+    }
+  }
+
   state.step = 'RESCHEDULE_TIME';
-  state.preferredDate = parsed.date.toISOString().split('T')[0];
+  state.preferredDate = formatDateInTz(parsed.date, timezone);
   await setState(redis, chatId, state);
 
   const slotRows = available.slice(0, 10).map((s, i) => ({
@@ -662,9 +1049,10 @@ async function handleRescheduleDateSelection(
 
   return {
     type: 'list',
-    body: `Available slots on *${formatDate(parsed.date, timezone)}*:`,
+    body: `📅 Available slots on *${formatDate(parsed.date, timezone)}*:\n\nSelect a time slot:`,
     buttonText: '🕐 Pick Slot',
     sections: [{ title: 'Available Slots', rows: slotRows }],
+    footer: available.length > 10 ? `${available.length - 10} more slots available` : undefined,
   };
 }
 
@@ -683,48 +1071,230 @@ async function handleRescheduleTimeSelection(
 
   const settings = await prisma.bookingSettings.findUnique({ where: { id: 'default' } });
   const timezone = settings?.businessTimezone || 'Asia/Kolkata';
-  const dateObj = new Date(state.preferredDate + 'T00:00:00');
+  const dateObj = parseDateInTz(state.preferredDate, timezone);
 
-  const slots = await engine.getAvailableSlots(dateObj, timezone);
+  let googleEvents: { start: Date; end: Date }[] = [];
+  try {
+    const dayEnd = addDaysInTz(dateObj, 1, timezone);
+    googleEvents = await gcal.getCalendarEvents(dateObj, dayEnd);
+  } catch { /* proceed without */ }
+
+  const slots = await engine.getAvailableSlots(dateObj, timezone, googleEvents);
   const available = slots.filter(s => s.available);
 
+  // Fast path: plain number or slot_N
   let num = NaN;
-  const slotMatch = text.match(/^slot_(\d+)$/);
-  if (slotMatch) num = parseInt(slotMatch[1]);
-  else num = parseInt(text.trim());
+  const trimmed = text.trim();
+  const plainNum = parseInt(trimmed);
+  const slotMatch = trimmed.match(/^slot_(\d+)$/);
 
-  if (isNaN(num) || num < 1 || num > available.length) {
-    return { type: 'text', text: 'Invalid selection. Please reply with a slot number.' };
+  if (slotMatch) {
+    num = parseInt(slotMatch[1]);
+  } else if (!isNaN(plainNum) && trimmed === String(plainNum)) {
+    num = plainNum;
   }
 
-  const selected = available[num - 1];
-  const result = await engine.rescheduleAppointment(
-    state.appointmentId,
-    selected.start,
-    selected.end,
-    redis,
-  );
+  // "show all slots" pattern
+  const showAllPattern = /\b(show|dekha|dikhao|dikha|batao|all|sab|other|aur|sabhi|more).*(slot|time|option|available|opening)\b|\b(slot|time|option|available).*(show|dekha|dikhao|dikha|batao|all|sab|other|aur|sabhi|more)\b/i;
+  if (isNaN(num) && showAllPattern.test(text)) {
+    const slotRows = available.slice(0, 10).map((s, i) => ({
+      id: `slot_${i + 1}`,
+      title: `${formatTime(s.start, timezone)} - ${formatTime(s.end, timezone)}`,
+      description: `Slot ${i + 1}`,
+    }));
 
-  if (!result.success) {
-    return { type: 'text', text: `Unable to reschedule: ${result.error}` };
+    return {
+      type: 'list',
+      body: `📅 Here are all available slots on *${formatDate(dateObj, timezone)}*\n\nSelect a time slot:`,
+      buttonText: '🕐 View Slots',
+      sections: [{ title: 'Available Slots', rows: slotRows }],
+      footer: available.length > 10 ? `${available.length - 10} more slots available` : undefined,
+    };
   }
 
-  try {
-    await scheduleReminders(result.appointment.id);
-    const calendarQueue = getCalendarSyncQueue();
-    await calendarQueue.add('sync', { action: 'CREATE', appointmentId: result.appointment.id });
-  } catch { /* non-critical */ }
+  // "different date" pattern
+  const changeDatePattern = /\b(different|another|other|change|dusri|alag)\s*(date|day|din|tarikh)\b/i;
+  if (isNaN(num) && changeDatePattern.test(text)) {
+    state.step = 'RESCHEDULE_DATE';
+    state.preferredDate = undefined;
+    state.selectedSlot = undefined;
+    await setState(redis, chatId, state);
+    return { type: 'text', text: 'Sure! What date would you like instead?\n\nExamples: "tomorrow", "next Monday", "15/05"' };
+  }
 
-  await clearState(redis, chatId);
+  // Cancel
+  if (isNaN(num) && /^(cancel|nevermind|never mind|no|n|nahi|leave|exit|quit|chhodo)$/i.test(trimmed.toLowerCase())) {
+    await clearState(redis, chatId);
+    return { type: 'text', text: 'No problem! Your appointment stays as is. 🙏' };
+  }
 
-  return {
-    type: 'text',
-    text: `✅ *Appointment Rescheduled!*\n\n📅 ${formatDate(selected.start, timezone)}\n🕐 ${formatTime(selected.start, timezone)} - ${formatTime(selected.end, timezone)}\n\nYou'll receive updated reminders. 🙏`,
-  };
+  // If not a simple number, use AI
+  if (isNaN(num)) {
+    const intent = await parseBookingIntent('ASK_TIME', text);
+
+    if (intent.action === 'cancel_flow') {
+      await clearState(redis, chatId);
+      return { type: 'text', text: 'No problem! Your appointment stays as is. 🙏' };
+    }
+
+    if (intent.action === 'show_slots') {
+      const slotRows = available.slice(0, 10).map((s, i) => ({
+        id: `slot_${i + 1}`,
+        title: `${formatTime(s.start, timezone)} - ${formatTime(s.end, timezone)}`,
+        description: `Slot ${i + 1}`,
+      }));
+
+      return {
+        type: 'list',
+        body: `📅 Here are all available slots on *${formatDate(dateObj, timezone)}*\n\nSelect a time slot:`,
+        buttonText: '🕐 View Slots',
+        sections: [{ title: 'Available Slots', rows: slotRows }],
+        footer: available.length > 10 ? `${available.length - 10} more slots available` : undefined,
+      };
+    }
+
+    if (intent.action === 'change_date') {
+      state.step = 'RESCHEDULE_DATE';
+      state.preferredDate = undefined;
+      state.selectedSlot = undefined;
+      await setState(redis, chatId, state);
+      return { type: 'text', text: 'Sure! What date would you like instead?\n\nExamples: "tomorrow", "next Monday", "15/05"' };
+    }
+
+    if (intent.action === 'select_option' && intent.value) {
+      num = parseInt(intent.value);
+    }
+  }
+
+  if (!isNaN(num) && num >= 1 && num <= available.length) {
+    const selected = available[num - 1];
+    const result = await engine.rescheduleAppointment(
+      state.appointmentId!,
+      selected.start,
+      selected.end,
+      redis,
+    );
+
+    if (!result.success) {
+      return { type: 'text', text: `Unable to reschedule: ${result.error}` };
+    }
+
+    try {
+      await scheduleReminders(result.appointment.id);
+      const calendarQueue = getCalendarSyncQueue();
+      if (result.appointment.googleEventId) {
+        await calendarQueue.add('sync', {
+          action: 'UPDATE',
+          appointmentId: result.appointment.id,
+          googleEventId: result.appointment.googleEventId,
+          data: {
+            startTimeUtc: selected.start,
+            endTimeUtc: selected.end,
+            customerName: result.appointment.customerName,
+          },
+        });
+      } else {
+        await calendarQueue.add('sync', { action: 'CREATE', appointmentId: result.appointment.id });
+      }
+    } catch { /* non-critical */ }
+
+    // Notify admin of reschedule
+    try {
+      const { getWhatsAppClient } = await import('../../infra/service-registry.js');
+      const waClient = getWhatsAppClient();
+      if (waClient && waClient.isReady()) {
+        const sock = waClient.getSocket();
+        const settingsForAdmin = await prisma.bookingSettings.findUnique({ where: { id: 'default' } });
+        const adminPhone = process.env.ADMIN_WHATSAPP_NUMBER || settingsForAdmin?.adminWhatsappNumber;
+        if (sock && adminPhone) {
+          let adminJid = adminPhone;
+          if (adminJid.length === 10 && /^\d+$/.test(adminJid)) adminJid = `91${adminJid}`;
+          const msg = `🚨 *Reschedule Alert!*\n\n*${result.appointment.customerName}* rescheduled their appointment.\n\n📅 ${formatDate(selected.start, timezone)}\n🕐 ${formatTime(selected.start, timezone)} - ${formatTime(selected.end, timezone)}\n📋 ID: ${result.appointment.shortId || result.appointment.id.slice(-6).toUpperCase()}`;
+          await sock.sendMessage(`${adminJid}@s.whatsapp.net`, { text: msg });
+        }
+      }
+    } catch (err) {
+      log.error({ err }, 'Failed to send admin reschedule notification');
+    }
+
+    await clearState(redis, chatId);
+
+    return {
+      type: 'text',
+      text: `✅ *Appointment Rescheduled!*\n\n📅 ${formatDate(selected.start, timezone)}\n🕐 ${formatTime(selected.start, timezone)} - ${formatTime(selected.end, timezone)}\n📋 Booking ID: ${result.appointment.shortId || result.appointment.id.slice(-6).toUpperCase()}\n\nYou'll receive updated reminders. 🙏`,
+    };
+  }
+
+  // Try time-based match
+  const parsed = parseNaturalDate(text);
+  if (parsed.timePreference) {
+    const match = findClosestSlot(available, parsed.timePreference, timezone);
+    if (match) {
+      const result = await engine.rescheduleAppointment(
+        state.appointmentId!,
+        match.start,
+        match.end,
+        redis,
+      );
+
+      if (!result.success) {
+        return { type: 'text', text: `Unable to reschedule: ${result.error}` };
+      }
+
+      try {
+        await scheduleReminders(result.appointment.id);
+        const calendarQueue = getCalendarSyncQueue();
+        if (result.appointment.googleEventId) {
+          await calendarQueue.add('sync', {
+            action: 'UPDATE',
+            appointmentId: result.appointment.id,
+            googleEventId: result.appointment.googleEventId,
+            data: {
+              startTimeUtc: match.start,
+              endTimeUtc: match.end,
+              customerName: result.appointment.customerName,
+            },
+          });
+        } else {
+          await calendarQueue.add('sync', { action: 'CREATE', appointmentId: result.appointment.id });
+        }
+      } catch { /* non-critical */ }
+
+      // Notify admin
+      try {
+        const { getWhatsAppClient } = await import('../../infra/service-registry.js');
+        const waClient = getWhatsAppClient();
+        if (waClient && waClient.isReady()) {
+          const sock = waClient.getSocket();
+          const settingsForAdmin = await prisma.bookingSettings.findUnique({ where: { id: 'default' } });
+          const adminPhone = process.env.ADMIN_WHATSAPP_NUMBER || settingsForAdmin?.adminWhatsappNumber;
+          if (sock && adminPhone) {
+            let adminJid = adminPhone;
+            if (adminJid.length === 10 && /^\d+$/.test(adminJid)) adminJid = `91${adminJid}`;
+            const msg = `🚨 *Reschedule Alert!*\n\n*${result.appointment.customerName}* rescheduled their appointment.\n\n📅 ${formatDate(match.start, timezone)}\n🕐 ${formatTime(match.start, timezone)} - ${formatTime(match.end, timezone)}\n📋 ID: ${result.appointment.shortId || result.appointment.id.slice(-6).toUpperCase()}`;
+            await sock.sendMessage(`${adminJid}@s.whatsapp.net`, { text: msg });
+          }
+        }
+      } catch (err) {
+        log.error({ err }, 'Failed to send admin reschedule notification');
+      }
+
+      await clearState(redis, chatId);
+
+      return {
+        type: 'text',
+        text: `✅ *Appointment Rescheduled!*\n\n📅 ${formatDate(match.start, timezone)}\n🕐 ${formatTime(match.start, timezone)} - ${formatTime(match.end, timezone)}\n📋 Booking ID: ${result.appointment.shortId || result.appointment.id.slice(-6).toUpperCase()}\n\nYou'll receive updated reminders. 🙏`,
+      };
+    }
+    return { type: 'text', text: 'That time isn\'t available. Please choose from the listed slots or try another time.' };
+  }
+
+  return { type: 'text', text: 'I didn\'t understand your selection. Please reply with a slot number (e.g., "1") or a time (e.g., "3 PM").' };
 }
 
-async function handleViewAppointments(phoneNumber: string): Promise<BookingResponse> {
-  const appointments = await engine.getCustomerAppointments(phoneNumber.replace(/\D/g, ''));
+async function handleViewAppointments(chatId: string, phoneNumber: string): Promise<BookingResponse> {
+  const { contactId } = await resolveContactForChat(chatId, phoneNumber);
+  const appointments = await engine.getCustomerAppointmentsByContact(contactId, phoneNumber.replace(/\D/g, ''));
   if (appointments.length === 0) {
     return { type: 'text', text: 'You don\'t have any upcoming appointments.\n\nWould you like to book one?' };
   }
@@ -733,7 +1303,7 @@ async function handleViewAppointments(phoneNumber: string): Promise<BookingRespo
   const tz = settings?.businessTimezone || 'Asia/Kolkata';
 
   const list = appointments
-    .map((a, i) => `${i + 1}. 📅 ${formatDate(a.startTimeUtc, tz)} at ${formatTime(a.startTimeUtc, tz)} — *${a.status}*`)
+    .map((a: any, i: number) => `${i + 1}. 📅 ${formatDate(a.startTimeUtc, tz)} at ${formatTime(a.startTimeUtc, tz)} — *${a.status}* (ID: ${a.shortId || a.id.slice(-6).toUpperCase()})`)
     .join('\n');
 
   return { type: 'text', text: `📋 *Your Upcoming Appointments:*\n\n${list}\n\nTo cancel or reschedule, just let me know!` };
@@ -744,22 +1314,11 @@ async function handleViewAppointments(phoneNumber: string): Promise<BookingRespo
 // ============================
 
 function formatDate(date: Date, timezone: string): string {
-  return new Intl.DateTimeFormat('en-IN', {
-    timeZone: timezone,
-    weekday: 'long',
-    day: 'numeric',
-    month: 'long',
-    year: 'numeric',
-  }).format(date);
+  return formatDisplayDateInTz(date, timezone);
 }
 
 function formatTime(date: Date, timezone: string): string {
-  return new Intl.DateTimeFormat('en-IN', {
-    timeZone: timezone,
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: true,
-  }).format(date);
+  return formatTimeInTz(date, timezone);
 }
 
 function findClosestSlot(
@@ -775,16 +1334,8 @@ function findClosestSlot(
   let closestDiff = Infinity;
 
   for (const slot of available) {
-    const formatter = new Intl.DateTimeFormat('en-US', {
-      timeZone: timezone,
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false,
-    });
-    const parts = formatter.formatToParts(slot.start);
-    const h = parseInt(parts.find(p => p.type === 'hour')?.value || '0');
-    const m = parseInt(parts.find(p => p.type === 'minute')?.value || '0');
-    const slotMinutes = h * 60 + m;
+    const { hour, minute } = getTimePartsInTz(slot.start, timezone);
+    const slotMinutes = hour * 60 + minute;
 
     const diff = Math.abs(slotMinutes - prefMinutes);
     if (diff < closestDiff) {

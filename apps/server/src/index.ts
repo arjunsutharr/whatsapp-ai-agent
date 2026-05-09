@@ -12,6 +12,7 @@ import { WhatsAppClient } from './modules/whatsapp/client.js';
 import { MessageDeduplicator } from './modules/whatsapp/deduplicator.js';
 import { MessageBatcher } from './modules/whatsapp/message-batcher.js';
 import { createMessageHandler } from './modules/whatsapp/handlers.js';
+import { IdentityService } from './modules/identity/identity-service.js';
 import { createPipeline } from './modules/ai/pipeline.js';
 import { IntentClassifier } from './modules/ai/intent-classifier.js';
 import { StaticResponder } from './modules/ai/static-responder.js';
@@ -75,14 +76,26 @@ async function main() {
     log.fatal('GEMINI_API_KEY not set in environment');
     process.exit(1);
   }
-  geminiApiKeys.push(primaryKey);
 
-  // Load additional keys (GEMINI_API_KEY2 through GEMINI_API_KEY10)
+  // Validate and load API keys — filter out invalid formats
+  const isValidGeminiKey = (key: string) => /^AIza[A-Za-z0-9_-]{30,}$/.test(key.trim());
+  const allRawKeys = [primaryKey];
   for (let i = 2; i <= 10; i++) {
     const key = process.env[`GEMINI_API_KEY${i}`];
-    if (key) geminiApiKeys.push(key);
+    if (key) allRawKeys.push(key);
   }
-  log.info({ keyCount: geminiApiKeys.length }, `Loaded ${geminiApiKeys.length} Gemini API keys for rotation`);
+  for (const key of allRawKeys) {
+    if (isValidGeminiKey(key)) {
+      geminiApiKeys.push(key.trim());
+    } else {
+      log.warn({ keyPrefix: key.slice(0, 8) + '...' }, 'Skipping invalid Gemini API key (not AIza... format)');
+    }
+  }
+  if (geminiApiKeys.length === 0) {
+    log.fatal('No valid Gemini API keys found (must start with AIza...)');
+    process.exit(1);
+  }
+  log.info({ keyCount: geminiApiKeys.length, skipped: allRawKeys.length - geminiApiKeys.length }, `Loaded ${geminiApiKeys.length} valid Gemini API keys for rotation`);
 
   const sseManager = new SSEManager();
 
@@ -107,11 +120,11 @@ async function main() {
   const aiService = new AIService({
     provider: circuitBreaker,
     fallbackMessage: fallbackTemplate?.message || "I'm having trouble right now. Our team will help you shortly.",
-    maxRetries: 0, // 0 for free tier (saves quota), increase to 1-2 on paid tier
+    maxRetries: 1, // 1 retry catches transient failures without burning quota
   });
 
   const promptComposer = new PromptComposer();
-  const sanitizer = new ResponseSanitizer(500);
+  const sanitizer = new ResponseSanitizer(800);
   const mutex = new ChatMutex(redis);
   const deduplicator = new MessageDeduplicator(redis);
   const cooldowns = new Map<string, number>();
@@ -150,12 +163,15 @@ async function main() {
     redis,
   });
 
+  const identityService = new IdentityService();
+
   const messageHandler = createMessageHandler({
     getWhatsAppClient: () => refs.whatsappClient!,
     deduplicator,
     batcher,
     sseManager,
     redis,
+    identityService,
     processPipeline,
   });
 
@@ -175,6 +191,7 @@ async function main() {
   // Wire up the lazy ref
   refs.whatsappClient = whatsappClient;
   setWhatsAppClient(whatsappClient);
+  whatsappClient.setIdentityService(identityService);
 
   // ===== Initialize Express =====
   const app = express();
@@ -383,13 +400,26 @@ async function main() {
     }
   }, 30 * 60 * 1000);
 
+  // Identity reconciliation — every 30 minutes, re-attempt phone resolution for unresolved contacts
+  const identityReconInterval = setInterval(async () => {
+    try {
+      const lidMap = whatsappClient.getLidToPhoneMap?.() || new Map<string, string>();
+      const resolved = await identityService.reconcileUnresolved(lidMap);
+      if (resolved > 0) {
+        log.info({ resolved }, '🔄 Identity reconciliation: resolved new phone numbers');
+      }
+    } catch (err) {
+      log.warn({ error: err instanceof Error ? err.message : String(err) }, 'Identity reconciliation failed');
+    }
+  }, 30 * 60 * 1000); // Every 30 minutes
+
   // ===== Graceful Shutdown =====
   initGracefulShutdown();
   onShutdown(async () => { log.info('Closing HTTP server...'); server.close(); });
   onShutdown(async () => { log.info('Disconnecting WhatsApp...'); await whatsappClient.disconnect(); });
   onShutdown(async () => { log.info('Cleaning up SSE...'); sseManager.cleanup(); });
   onShutdown(async () => { log.info('Cleaning up batcher...'); batcher.cleanup(); });
-  onShutdown(async () => { log.info('Stopping periodic tasks...'); clearInterval(staleResetInterval); clearInterval(reminderCronInterval); });
+  onShutdown(async () => { log.info('Stopping periodic tasks...'); clearInterval(staleResetInterval); clearInterval(reminderCronInterval); clearInterval(identityReconInterval); });
   onShutdown(async () => { log.info('Closing booking workers...'); await reminderWorker.close(); await calendarSyncWorker.close(); await closeBookingQueues(); });
   onShutdown(async () => { log.info('Closing Redis...'); redis.disconnect(); });
   onShutdown(async () => { log.info('Closing database...'); await prisma.$disconnect(); });

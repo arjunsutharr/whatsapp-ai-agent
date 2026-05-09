@@ -40,7 +40,7 @@ export interface SlotQuery {
 }
 
 export interface BookingConversationState {
-  step: 'ASK_DATE' | 'ASK_TIME' | 'ASK_NAME' | 'CONFIRM' | 'DONE' | 'CANCEL_CONFIRM' | 'RESCHEDULE_DATE' | 'RESCHEDULE_TIME';
+  step: 'ASK_DATE' | 'ASK_TIME' | 'ASK_NAME' | 'CONFIRM' | 'DONE' | 'CANCEL_CONFIRM' | 'RESCHEDULE_DATE' | 'RESCHEDULE_TIME' | 'EXISTING_APPOINTMENT';
   preferredDate?: string;   // YYYY-MM-DD
   selectedSlot?: { start: string; end: string }; // ISO strings
   appointmentId?: string;   // For reschedule/cancel

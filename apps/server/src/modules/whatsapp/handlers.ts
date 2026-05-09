@@ -7,6 +7,7 @@ import { MessageDeduplicator } from './deduplicator.js';
 import { MessageBatcher } from './message-batcher.js';
 import { WhatsAppClient } from './client.js';
 import type { SSEManager } from '../api/sse/event-emitter.js';
+import type { IdentityService } from '../identity/identity-service.js';
 
 const ATTACHMENT_PLACEHOLDER: Record<string, string> = {
   IMAGE: '[Customer sent an image]',
@@ -23,6 +24,7 @@ interface HandlerDependencies {
   batcher: MessageBatcher;
   sseManager: SSEManager;
   redis: Redis;
+  identityService: IdentityService;
   processPipeline: (chatId: string, text: string, correlationId: string) => Promise<void>;
 }
 
@@ -76,6 +78,39 @@ export function createMessageHandler(deps: HandlerDependencies) {
     const chat = await upsertChat(validated, botAccount?.phoneNumber);
     await storeMessage(chat.id, validated, SenderType.USER);
 
+    // 5.5. Upsert Contact identity (centralized identity resolution)
+    if (!validated.fromMe) {
+      try {
+        const contact = await deps.identityService.upsertFromMessage({
+          remoteJid: validated.remoteJid,
+          pushName: validated.pushName,
+          remoteJidAlt: validated.remoteJidAlt,
+        });
+
+        // Link Chat to Contact if not already linked
+        if (!chat.contactId || chat.contactId !== contact.id) {
+          await deps.identityService.linkChatToContact(chat.id, contact.id);
+        }
+
+        // Try in-memory LID map as additional resolution source
+        if (contact.phoneConfidence === 'UNRESOLVED' && validated.remoteJid.endsWith('@lid')) {
+          const resolvedPhone = deps.getWhatsAppClient().getPhoneForLid(validated.remoteJid);
+          if (resolvedPhone) {
+            await deps.identityService.updatePhoneNumber(
+              contact.id, resolvedPhone, 'INFERRED', 'signal_repo',
+            );
+          }
+        }
+
+        log.info(
+          { chatId: chat.id, contactId: contact.id, identity: contact.whatsappIdentity, type: contact.identityType, hasPhone: !!contact.phoneNumber },
+          'Contact identity resolved',
+        );
+      } catch (err) {
+        log.warn({ error: err instanceof Error ? err.message : String(err) }, 'Contact upsert failed (non-critical)');
+      }
+    }
+
     // 6. Emit SSE event for dashboard
     deps.sseManager.broadcast('message:new', {
       chatId: chat.id,
@@ -108,6 +143,48 @@ export function createMessageHandler(deps: HandlerDependencies) {
     // 9. Route to AI pipeline
     await deps.processPipeline(chat.id, combinedText, correlationId);
   };
+}
+
+/**
+ * Try to resolve a real phone number from a WhatsApp LID JID.
+ * Uses Baileys' internal signalRepository LID mapping.
+ */
+async function resolvePhoneFromLid(
+  lidJid: string,
+  waClient: WhatsAppClient,
+  log: any,
+): Promise<string | null> {
+  const sock = waClient.getSocket();
+  if (!sock) return null;
+
+  // Try signalRepository.lidMapping (Baileys internal mapping)
+  try {
+    const repo = (sock as any).signalRepository;
+    if (repo?.lidMapping?.getPNForLID) {
+      const pnJid = await repo.lidMapping.getPNForLID(lidJid);
+      if (pnJid) {
+        const phone = pnJid.split('@')[0];
+        if (phone && phone.length <= 15) return phone;
+      }
+    }
+  } catch { /* not available in this version */ }
+
+  // Fallback: check store contacts
+  try {
+    const store = (sock as any).store;
+    if (store?.contacts) {
+      const lid = lidJid.split('@')[0];
+      for (const [jid, contact] of Object.entries(store.contacts)) {
+        const c = contact as any;
+        if (c.lid === lid || c.lidJid === lidJid) {
+          const phone = jid.split('@')[0];
+          if (phone && phone.length <= 15 && /^\d+$/.test(phone)) return phone;
+        }
+      }
+    }
+  } catch { /* store not available */ }
+
+  return null;
 }
 
 /**

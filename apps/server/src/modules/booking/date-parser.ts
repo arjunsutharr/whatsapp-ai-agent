@@ -2,7 +2,18 @@
  * Deterministic natural-language date parser.
  * Resolves relative date expressions like "tomorrow", "next Monday", "after lunch"
  * into concrete Date objects. No AI involved.
+ *
+ * ALL dates are resolved relative to the business timezone.
  */
+
+import {
+  startOfDayInTz,
+  addDaysInTz,
+  getNextWeekdayInTz,
+  getDayPartsInTz,
+  parseDateInTz,
+  type BusinessDate,
+} from '../../infra/date-utils.js';
 
 const WEEKDAY_MAP: Record<string, number> = {
   sunday: 0, sun: 0,
@@ -42,44 +53,78 @@ export interface ParsedDate {
 
 /**
  * Parse a natural language date reference into a concrete date.
- * All dates returned in the specified timezone context.
+ * All dates are resolved in the business timezone context.
+ *
+ * @param input - User text to parse
+ * @param timezone - Business timezone (e.g., 'Asia/Kolkata')
+ * @param referenceDate - Reference "now" (defaults to current time)
  */
-export function parseNaturalDate(input: string, referenceDate: Date = new Date()): ParsedDate {
+export function parseNaturalDate(
+  input: string,
+  timezone: string = 'Asia/Kolkata',
+  referenceDate: Date = new Date(),
+): ParsedDate {
   const text = input.toLowerCase().trim();
   const result: ParsedDate = { date: null, confidence: 'none', raw: input };
 
   // 1. Exact date: YYYY-MM-DD or DD/MM/YYYY or DD-MM-YYYY
   const isoMatch = text.match(/(\d{4})-(\d{1,2})-(\d{1,2})/);
   if (isoMatch) {
-    const d = new Date(parseInt(isoMatch[1]), parseInt(isoMatch[2]) - 1, parseInt(isoMatch[3]));
-    if (!isNaN(d.getTime())) {
+    const year = parseInt(isoMatch[1]);
+    const month = parseInt(isoMatch[2]);
+    const day = parseInt(isoMatch[3]);
+    try {
+      const padM = month.toString().padStart(2, '0');
+      const padD = day.toString().padStart(2, '0');
+      const d = parseDateInTz(`${year}-${padM}-${padD}`, timezone);
       result.date = d;
       result.confidence = 'exact';
-    }
+    } catch { /* invalid date */ }
   }
 
   const dmyMatch = !result.date && text.match(/(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})/);
   if (dmyMatch) {
-    const d = new Date(parseInt(dmyMatch[3]), parseInt(dmyMatch[2]) - 1, parseInt(dmyMatch[1]));
-    if (!isNaN(d.getTime())) {
+    const day = parseInt(dmyMatch[1]);
+    const month = parseInt(dmyMatch[2]);
+    const year = parseInt(dmyMatch[3]);
+    try {
+      const padM = month.toString().padStart(2, '0');
+      const padD = day.toString().padStart(2, '0');
+      const d = parseDateInTz(`${year}-${padM}-${padD}`, timezone);
       result.date = d;
       result.confidence = 'exact';
+    } catch { /* invalid date */ }
+  }
+
+  // 2.5 Short date: DD/MM (no year — assume current year)
+  if (!result.date) {
+    const shortMatch = text.match(/^(\d{1,2})[\/\-](\d{1,2})$/);
+    if (shortMatch) {
+      const day = parseInt(shortMatch[1]);
+      const month = parseInt(shortMatch[2]);
+      const parts = getDayPartsInTz(referenceDate, timezone);
+      try {
+        const padM = month.toString().padStart(2, '0');
+        const padD = day.toString().padStart(2, '0');
+        const d = parseDateInTz(`${parts.year}-${padM}-${padD}`, timezone);
+        result.date = d;
+        result.confidence = 'exact';
+      } catch { /* invalid date */ }
     }
   }
 
   // 2. Relative: today, tomorrow, day after tomorrow, kal, parson
   if (!result.date) {
-    const today = new Date(referenceDate);
-    today.setHours(0, 0, 0, 0);
+    const today = startOfDayInTz(timezone, referenceDate);
 
     if (/\b(today|aaj|aaj)\b/.test(text)) {
       result.date = today;
       result.confidence = 'exact';
     } else if (/\b(tomorrow|kal|kl)\b/.test(text)) {
-      result.date = addDays(today, 1);
+      result.date = addDaysInTz(today, 1, timezone);
       result.confidence = 'exact';
     } else if (/\b(day after tomorrow|parson|parso)\b/.test(text)) {
-      result.date = addDays(today, 2);
+      result.date = addDaysInTz(today, 2, timezone);
       result.confidence = 'exact';
     }
   }
@@ -90,7 +135,7 @@ export function parseNaturalDate(input: string, referenceDate: Date = new Date()
     if (nextMatch) {
       const day = WEEKDAY_MAP[nextMatch[1]];
       if (day !== undefined) {
-        result.date = getNextWeekday(referenceDate, day);
+        result.date = getNextWeekdayInTz(referenceDate, day, timezone);
         result.confidence = 'exact';
       }
     }
@@ -100,7 +145,7 @@ export function parseNaturalDate(input: string, referenceDate: Date = new Date()
   if (!result.date) {
     for (const [name, day] of Object.entries(WEEKDAY_MAP)) {
       if (text.includes(name)) {
-        result.date = getNextWeekday(referenceDate, day);
+        result.date = getNextWeekdayInTz(referenceDate, day, timezone);
         result.confidence = 'inferred';
         break;
       }
@@ -111,9 +156,8 @@ export function parseNaturalDate(input: string, referenceDate: Date = new Date()
   if (!result.date) {
     const inDaysMatch = text.match(/in\s+(\d+)\s+days?/);
     if (inDaysMatch) {
-      const today = new Date(referenceDate);
-      today.setHours(0, 0, 0, 0);
-      result.date = addDays(today, parseInt(inDaysMatch[1]));
+      const today = startOfDayInTz(timezone, referenceDate);
+      result.date = addDaysInTz(today, parseInt(inDaysMatch[1]), timezone);
       result.confidence = 'exact';
     }
   }
@@ -121,7 +165,7 @@ export function parseNaturalDate(input: string, referenceDate: Date = new Date()
   // 6. "next week"
   if (!result.date) {
     if (/\b(next week|agle hafte|agle week)\b/.test(text)) {
-      result.date = getNextWeekday(referenceDate, 1); // Next Monday
+      result.date = getNextWeekdayInTz(referenceDate, 1, timezone); // Next Monday
       result.confidence = 'inferred';
     }
   }
@@ -135,38 +179,44 @@ export function parseNaturalDate(input: string, referenceDate: Date = new Date()
   }
 
   // Parse explicit time: "3pm", "3:30 PM", "15:00", "3 baje"
+  // IMPORTANT: Must NOT match numbers inside date patterns (e.g., "11/5/2026" should NOT extract 11 as a time)
   if (!result.timePreference) {
-    const timeMatch = text.match(/(\d{1,2})(?::(\d{2}))?\s*(am|pm|baje)?/i);
-    if (timeMatch) {
-      let hour = parseInt(timeMatch[1]);
-      const minute = timeMatch[2] ? parseInt(timeMatch[2]) : 0;
-      const period = timeMatch[3]?.toLowerCase();
+    // First strip out date patterns to avoid false matches
+    const textWithoutDates = text
+      .replace(/\d{1,2}[\/-]\d{1,2}[\/-]\d{2,4}/g, '')  // DD/MM/YYYY
+      .replace(/\d{4}[\/-]\d{1,2}[\/-]\d{1,2}/g, '')     // YYYY-MM-DD
+      .replace(/\d{1,2}[\/-]\d{1,2}/g, '')                // DD/MM
+      .trim();
 
-      if (period === 'pm' && hour < 12) hour += 12;
-      if (period === 'am' && hour === 12) hour = 0;
-      if (period === 'baje' && hour < 12 && hour >= 1 && hour <= 6) hour += 12; // Assume PM for "3 baje"
+    if (textWithoutDates) {
+      const timeMatch = textWithoutDates.match(/(\d{1,2})(?::(\d{2}))?\s*(am|pm|baje)/i);
+      if (timeMatch) {
+        let hour = parseInt(timeMatch[1]);
+        const minute = timeMatch[2] ? parseInt(timeMatch[2]) : 0;
+        const period = timeMatch[3]?.toLowerCase();
 
-      if (hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59) {
-        result.timePreference = { hour, minute };
+        if (period === 'pm' && hour < 12) hour += 12;
+        if (period === 'am' && hour === 12) hour = 0;
+        if (period === 'baje' && hour < 12 && hour >= 1 && hour <= 6) hour += 12;
+
+        if (hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59) {
+          result.timePreference = { hour, minute };
+        }
+      }
+
+      // Also try HH:MM 24-hour format (must have colon to be unambiguous)
+      if (!result.timePreference) {
+        const time24Match = textWithoutDates.match(/\b(\d{1,2}):(\d{2})\b/);
+        if (time24Match) {
+          const hour = parseInt(time24Match[1]);
+          const minute = parseInt(time24Match[2]);
+          if (hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59) {
+            result.timePreference = { hour, minute };
+          }
+        }
       }
     }
   }
 
   return result;
-}
-
-function addDays(date: Date, days: number): Date {
-  const d = new Date(date);
-  d.setDate(d.getDate() + days);
-  return d;
-}
-
-function getNextWeekday(from: Date, targetDay: number): Date {
-  const d = new Date(from);
-  d.setHours(0, 0, 0, 0);
-  const currentDay = d.getDay();
-  let daysAhead = targetDay - currentDay;
-  if (daysAhead <= 0) daysAhead += 7;
-  d.setDate(d.getDate() + daysAhead);
-  return d;
 }

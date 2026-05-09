@@ -13,6 +13,7 @@
 
 import { Worker } from 'bullmq';
 import { prisma, ReminderStatus } from '@repo/database';
+import { formatDisplayDateInTz, formatTimeInTz } from '../../infra/date-utils.js';
 import { createModuleLogger } from '../../infra/logger.js';
 import { getWhatsAppClient } from '../../infra/service-registry.js';
 import type Redis from 'ioredis';
@@ -163,7 +164,17 @@ export function startCalendarSyncWorker(redis: Redis): Worker {
         }
         case 'UPDATE': {
           if (googleEventId && eventData) {
-            await gcal.updateCalendarEvent(googleEventId, eventData);
+            // Re-read appointment to get the latest phone (may have been resolved since creation)
+            const apt = await prisma.appointment.findUnique({
+              where: { id: appointmentId },
+              include: { contact: true },
+            });
+            const phone = apt?.contact?.phoneNumber || apt?.phoneNumber || '';
+            await gcal.updateCalendarEvent(googleEventId, {
+              ...eventData,
+              phoneNumber: phone,
+              appointmentId,
+            });
           }
           break;
         }
@@ -191,33 +202,25 @@ function buildReminderMessage(
   timezone: string,
 ): string {
   const date = new Date(startTimeUtc);
-  const formatter = new Intl.DateTimeFormat('en-IN', {
-    timeZone: timezone,
-    weekday: 'long',
-    year: 'numeric',
-    month: 'long',
-    day: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: true,
-  });
-  const formattedTime = formatter.format(date);
+  const formattedDate = formatDisplayDateInTz(date, timezone);
+  const formattedTime = formatTimeInTz(date, timezone);
+  const formattedDateTime = `${formattedDate} at ${formattedTime}`;
 
   switch (template) {
     case 'admin_day_before':
-      return `📅 *Reminder*\n\nYou have an appointment with *${customerName}* tomorrow.\n\n🕐 ${formattedTime}\n\nPlease prepare accordingly.`;
+      return `📅 *Reminder*\n\nYou have an appointment with *${customerName}* tomorrow.\n\n🕐 ${formattedDateTime}\n\nPlease prepare accordingly.`;
 
     case 'admin_same_day':
-      return `⏰ *Upcoming Appointment*\n\nYour appointment with *${customerName}* is coming up soon.\n\n🕐 ${formattedTime}`;
+      return `⏰ *Upcoming Appointment*\n\nYour appointment with *${customerName}* is coming up soon.\n\n🕐 ${formattedDateTime}`;
 
     case 'customer_day_before':
-      return `🙏 *Appointment Reminder*\n\nHi ${customerName},\n\nThis is a reminder for your appointment tomorrow.\n\n📅 ${formattedTime}\n\nIf you need to reschedule, please let us know.`;
+      return `🙏 *Appointment Reminder*\n\nHi ${customerName},\n\nThis is a reminder for your appointment tomorrow.\n\n📅 ${formattedDateTime}\n\nIf you need to reschedule, please let us know.`;
 
     case 'customer_same_day':
-      return `⏰ *Appointment Today*\n\nHi ${customerName},\n\nYour appointment is coming up soon!\n\n📅 ${formattedTime}\n\nWe look forward to seeing you.`;
+      return `⏰ *Appointment Today*\n\nHi ${customerName},\n\nYour appointment is coming up soon!\n\n📅 ${formattedDateTime}\n\nWe look forward to seeing you.`;
 
     default:
-      return `Reminder: Your appointment is on ${formattedTime}.`;
+      return `Reminder: Your appointment is on ${formattedDateTime}.`;
   }
 }
 

@@ -42,8 +42,8 @@ export class GeminiProvider implements AIProvider {
       model,
       systemInstruction: systemPrompt,
       generationConfig: {
-        maxOutputTokens: maxOutputLength ?? 500,
-        temperature: 0.7,
+        maxOutputTokens: maxOutputLength ?? 700,
+        temperature: 0.75,
         topP: 0.9,
       },
     });

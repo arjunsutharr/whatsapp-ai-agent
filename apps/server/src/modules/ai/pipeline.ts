@@ -2,7 +2,7 @@ import { AIService, PromptComposer, ResponseSanitizer } from "@repo/ai";
 import { ChatStatus, prisma, SenderType } from "@repo/database";
 import type { ConversationMessage, IntentClass, StepTiming } from "@repo/shared";
 import { ESCALATION_INTENTS, MAX_CONTEXT_MESSAGES, ESCALATION_CONTEXT_MESSAGES, AI_SKIP_REASONS } from "@repo/shared";
-import { calculateTypingDelay, sleep } from "../../infra/delay.js";
+import { calculateTypingDelay, calculateIntentDelay, sleep } from "../../infra/delay.js";
 import { createCorrelationLogger } from "../../infra/logger.js";
 import { ChatMutex } from "../../infra/mutex.js";
 import type { SSEManager } from "../api/sse/event-emitter.js";
@@ -13,6 +13,7 @@ import { StaticResponder } from "./static-responder.js";
 import { ResponseCache } from "./response-cache.js";
 import { handleBookingMessage } from "../booking/ai-booking-handler.js";
 import type Redis from 'ioredis';
+import { utcMidnight, getTimePartsInTz } from '../../infra/date-utils.js';
 
 interface PipelineDeps {
   aiService: AIService;
@@ -98,8 +99,7 @@ export function createPipeline(deps: PipelineDeps) {
       // Budget check (requires async DB query — separate from sync gate checks)
       let budgetExhausted = false;
       if (settings.dailyTokenBudget > 0) {
-        const today = new Date();
-        today.setHours(0, 0, 0, 0);
+        const today = utcMidnight();
         const usage = await prisma.tokenUsage.findUnique({
           where: { date: today },
         });
@@ -236,9 +236,10 @@ export function createPipeline(deps: PipelineDeps) {
       if (staticResponse) {
         log.info({ chatId, intent: detectedIntent, source: staticResponse.source }, "Static response");
 
-        // Deliver static response
-        await deliverAndStore(
-          chatId, chat, staticResponse.content, deps, settings, log,
+        // Deliver static response with intent-aware delay
+        const responseType = staticResponse.source === 'greeting' ? 'greeting' as const : 'static' as const;
+        await deliverAndStoreWithIntentDelay(
+          chatId, chat, staticResponse.content, deps, log, responseType,
         );
         await logAiSkip(chatId, detectedIntent, AI_SKIP_REASONS.STATIC, pipelineStart, timings);
 
@@ -266,7 +267,7 @@ export function createPipeline(deps: PipelineDeps) {
       if (cachedResponse) {
         log.info({ chatId, intent: detectedIntent }, "Cache hit");
 
-        await deliverAndStore(chatId, chat, cachedResponse, deps, settings, log);
+        await deliverAndStoreWithIntentDelay(chatId, chat, cachedResponse, deps, log, 'cache');
         await logAiSkip(chatId, detectedIntent, AI_SKIP_REASONS.CACHE_HIT, pipelineStart, timings);
 
         deps.cooldowns.set(chatId, Date.now());
@@ -386,15 +387,21 @@ export function createPipeline(deps: PipelineDeps) {
       // Check if AI generation failed (fallback response)
       if (aiResponse.finishReason === "ERROR") {
         log.warn(
-          { chatId },
-          "AI generation failed — sending fallback, keeping AI active",
+          { chatId, intent: detectedIntent },
+          "AI generation failed — sending intent-aware fallback",
         );
 
-        const fallback = await prisma.fallbackTemplate.findUnique({
-          where: { scenario: "outage" },
-        });
-        if (fallback?.enabled) {
-          aiResponse.content = fallback.message;
+        // Intent-aware fallback — more helpful than generic outage message
+        const intentFallback = getIntentAwareFallback(detectedIntent);
+        if (intentFallback) {
+          aiResponse.content = intentFallback;
+        } else {
+          const fallback = await prisma.fallbackTemplate.findUnique({
+            where: { scenario: "outage" },
+          });
+          if (fallback?.enabled) {
+            aiResponse.content = fallback.message;
+          }
         }
         deps.sseManager.broadcast("ai:error", {
           chatId,
@@ -419,7 +426,7 @@ export function createPipeline(deps: PipelineDeps) {
       }
 
       // ===== STEP 9: Low-Confidence Handoff =====
-      const confidenceThreshold = settings.aiConfidenceThreshold || 0.7;
+      const confidenceThreshold = settings.aiConfidenceThreshold || 0.55;
       if (
         aiResponse.confidence < confidenceThreshold &&
         aiResponse.finishReason !== "ERROR"
@@ -524,8 +531,7 @@ export function createPipeline(deps: PipelineDeps) {
       });
 
       // Update daily token usage
-      const today = new Date();
-      today.setHours(0, 0, 0, 0);
+      const today = utcMidnight();
       await prisma.tokenUsage.upsert({
         where: { date: today },
         update: {
@@ -671,14 +677,8 @@ function gateCheck(
 
 function isInQuietHours(start: string, end: string, timezone: string): boolean {
   try {
-    const now = new Date();
-    const formatter = new Intl.DateTimeFormat("en-US", {
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: false,
-      timeZone: timezone,
-    });
-    const currentTime = formatter.format(now);
+    const { hour, minute } = getTimePartsInTz(new Date(), timezone);
+    const currentTime = `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
 
     if (start <= end) {
       return currentTime >= start && currentTime < end;
@@ -708,9 +708,9 @@ async function sendWhatsAppMessage(
     const jid = chat.remoteJid || `${chat.phoneNumber}@s.whatsapp.net`;
 
     const delayMs = calculateTypingDelay(content, {
-      minMs: settings.typingDelayMin || 1500,
-      maxMs: settings.typingDelayMax || 5000,
-      varianceMs: settings.typingDelayVariance || 500,
+      minMs: settings.typingDelayMin || 1000,
+      maxMs: settings.typingDelayMax || 3000,
+      varianceMs: settings.typingDelayVariance || 300,
     });
 
     await sock.sendPresenceUpdate("composing", jid);
@@ -721,6 +721,36 @@ async function sendWhatsAppMessage(
     log.info(
       { chatId, delayMs, responseLength: content.length },
       "Message sent",
+    );
+  }
+}
+
+/**
+ * Send a message with intent-aware typing delay.
+ * Used by static, cache, and other non-AI paths for natural-feeling speed.
+ */
+async function sendWhatsAppMessageWithIntentDelay(
+  chatId: string,
+  chat: { remoteJid: string | null; phoneNumber: string },
+  content: string,
+  deps: PipelineDeps,
+  log: any,
+  responseType: 'greeting' | 'static' | 'cache' | 'booking' | 'ai' | 'fallback',
+): Promise<void> {
+  const waClient = deps.getWhatsAppClient();
+  const sock = waClient.getSocket();
+  if (sock && waClient.isReady()) {
+    const jid = chat.remoteJid || `${chat.phoneNumber}@s.whatsapp.net`;
+    const delayMs = calculateIntentDelay(content, responseType);
+
+    await sock.sendPresenceUpdate("composing", jid);
+    await sleep(delayMs);
+    await sock.sendPresenceUpdate("available", jid);
+
+    await sock.sendMessage(jid, { text: content });
+    log.info(
+      { chatId, delayMs, responseType, responseLength: content.length },
+      "Message sent (intent delay)",
     );
   }
 }
@@ -745,6 +775,34 @@ async function deliverAndStore(
   });
 
   // Update chat
+  await prisma.chat.update({
+    where: { id: chatId },
+    data: {
+      lastMessage: content,
+      lastMessageAt: new Date(),
+      lastActivityAt: new Date(),
+    },
+  });
+}
+
+/**
+ * Deliver + store with intent-aware delay.
+ * Used by static/cache/greeting paths for natural-feeling response speed.
+ */
+async function deliverAndStoreWithIntentDelay(
+  chatId: string,
+  chat: { remoteJid: string | null; phoneNumber: string },
+  content: string,
+  deps: PipelineDeps,
+  log: any,
+  responseType: 'greeting' | 'static' | 'cache' | 'booking' | 'ai' | 'fallback',
+): Promise<void> {
+  await sendWhatsAppMessageWithIntentDelay(chatId, chat, content, deps, log, responseType);
+
+  await prisma.message.create({
+    data: { chatId, senderType: SenderType.AI, content },
+  });
+
   await prisma.chat.update({
     where: { id: chatId },
     data: {
@@ -910,3 +968,33 @@ async function triggerSummarization(
   }
 }
 
+/**
+ * Return a helpful, intent-specific fallback message when AI generation fails.
+ * This is much better UX than a generic "technical issue" message.
+ */
+function getIntentAwareFallback(intent: string): string | null {
+  switch (intent) {
+    case 'faq':
+    case 'general':
+      return '🙏 Welcome to Spanda Wellness!\n\nHere\'s how I can help:\n\n1️⃣ *Book an Appointment* — Just say "book appointment"\n2️⃣ *Class Info* — Ask about yoga, meditation, or wellness classes\n3️⃣ *Pricing* — Ask "what are the prices?"\n4️⃣ *Location & Hours* — Ask "where are you located?"\n5️⃣ *Talk to Us* — Say "connect me to someone"\n\nPlease feel free to ask anything! 😊';
+
+    case 'pricing':
+      return '💰 For detailed pricing information, please contact us directly or say *"connect me to someone"* and our team will help you with the latest plans and offers.';
+
+    case 'booking':
+      return '📅 I\'d love to help you book an appointment! Just say *"book appointment"* and I\'ll guide you through the process step by step.';
+
+    case 'human_support':
+    case 'escalation':
+      return '🙏 I understand you\'d like to speak with our team. Please hold on — our team will get back to you shortly. You can also reach us directly during business hours.';
+
+    case 'complaint':
+      return '🙏 We\'re sorry to hear you\'re facing an issue. Your concern is important to us. Our team has been notified and will reach out to you as soon as possible.';
+
+    case 'refund':
+      return '🙏 We understand your concern about a refund. Our team will review your request and get back to you shortly. Thank you for your patience.';
+
+    default:
+      return null;
+  }
+}

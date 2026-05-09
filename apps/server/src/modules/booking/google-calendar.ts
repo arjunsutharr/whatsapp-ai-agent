@@ -142,6 +142,7 @@ async function gcalFetch(path: string, options: RequestInit = {}): Promise<any> 
 
 export async function createCalendarEvent(appointment: {
   id: string;
+  shortId?: string | null;
   customerName: string;
   phoneNumber: string;
   startTimeUtc: Date;
@@ -152,11 +153,14 @@ export async function createCalendarEvent(appointment: {
   if (!calendarId) return null;
 
   try {
+    const isLikeLid = appointment.phoneNumber.replace(/\D/g, '').length > 13;
+    const displayPhone = isLikeLid ? 'WhatsApp-only (phone pending resolution)' : appointment.phoneNumber;
+
     const event = await gcalFetch(`/calendars/${encodeURIComponent(calendarId)}/events`, {
       method: 'POST',
       body: JSON.stringify({
         summary: `Appointment: ${appointment.customerName}`,
-        description: `Phone: ${appointment.phoneNumber}\nBooking ID: ${appointment.id}${appointment.notes ? '\nNotes: ' + appointment.notes : ''}`,
+        description: `Booking ID: ${appointment.shortId || appointment.id}\nPhone: ${displayPhone}${appointment.notes ? '\nNotes: ' + appointment.notes : ''}`,
         start: { dateTime: appointment.startTimeUtc.toISOString() },
         end: { dateTime: appointment.endTimeUtc.toISOString() },
       }),
@@ -202,22 +206,30 @@ export async function deleteCalendarEvent(googleEventId: string): Promise<boolea
 
 export async function updateCalendarEvent(
   googleEventId: string,
-  data: { startTimeUtc: Date; endTimeUtc: Date; customerName: string },
+  data: { startTimeUtc: Date; endTimeUtc: Date; customerName: string; phoneNumber?: string; appointmentId?: string },
 ): Promise<boolean> {
   const calendarId = process.env.GOOGLE_CALENDAR_ID;
   if (!calendarId) return false;
 
   try {
+    const displayPhone = data.phoneNumber && data.phoneNumber.replace(/\D/g, '').length <= 15
+      ? data.phoneNumber
+      : 'WhatsApp-only (phone pending resolution)';
+
+    const body: Record<string, any> = {
+      summary: `Appointment: ${data.customerName}`,
+      start: { dateTime: data.startTimeUtc.toISOString() },
+      end: { dateTime: data.endTimeUtc.toISOString() },
+    };
+
+    // Include phone in description if available
+    if (data.phoneNumber || data.appointmentId) {
+      body.description = `Phone: ${displayPhone}${data.appointmentId ? '\nBooking ID: ' + data.appointmentId : ''}`;
+    }
+
     await gcalFetch(
       `/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(googleEventId)}`,
-      {
-        method: 'PATCH',
-        body: JSON.stringify({
-          summary: `Appointment: ${data.customerName}`,
-          start: { dateTime: data.startTimeUtc.toISOString() },
-          end: { dateTime: data.endTimeUtc.toISOString() },
-        }),
-      },
+      { method: 'PATCH', body: JSON.stringify(body) },
     );
     return true;
   } catch (err: any) {

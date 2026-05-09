@@ -6,6 +6,7 @@ const log = createModuleLogger('whatsapp:validator');
 
 export interface ValidatedMessage {
   remoteJid: string;
+  remoteJidAlt: string | null; // Alternate JID (PN when primary is LID)
   phoneNumber: string;
   messageId: string;
   text: string;
@@ -144,8 +145,12 @@ export function validateMessage(
   // Extract phone number from JID
   const phoneNumber = remoteJid.split('@')[0];
 
+  // Extract alternate JID (Baileys provides remoteJidAlt when primary is LID)
+  const remoteJidAlt = (key as any).remoteJidAlt || null;
+
   return {
     remoteJid,
+    remoteJidAlt,
     phoneNumber,
     messageId: key.id || '',
     text: text.trim(),

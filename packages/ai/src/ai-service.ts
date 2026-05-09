@@ -30,13 +30,15 @@ export class AIService {
         return await this.provider.generateResponse(params);
       } catch (error) {
         lastError = error instanceof Error ? error : new Error(String(error));
+        const msg = lastError.message.toLowerCase();
 
-        // Don't retry on circuit breaker open
-        if (lastError.message.includes('Circuit breaker is OPEN')) {
-          break;
-        }
+        // Don't retry on non-transient errors
+        if (msg.includes('circuit breaker is open')) break;
+        if (msg.includes('resource_exhausted') || msg.includes('quota') || msg.includes('429')) break;
+        if (msg.includes('safety') || msg.includes('blocked') || msg.includes('harm')) break;
+        if (msg.includes('invalid') && msg.includes('key')) break;
 
-        // Exponential backoff between retries
+        // Retry on transient failures and timeouts
         if (attempt < this.maxRetries) {
           const delay = Math.pow(2, attempt) * 1000;
           await new Promise((resolve) => setTimeout(resolve, delay));

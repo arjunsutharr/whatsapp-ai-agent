@@ -126,20 +126,51 @@ export class KnowledgeRetriever {
   }
 
   /**
-   * Expand words with basic English stems for better recall.
-   * e.g. "teachers" → ["teachers", "teacher"], "teaching" → ["teaching", "teach"]
+   * Expand words with basic English stems and Hindi/Hinglish synonyms for better recall.
+   * e.g. "teachers" → ["teachers", "teacher"], "yog" → ["yog", "yoga"]
    */
   private expandWithStems(words: string[]): string[] {
+    // Hindi/Hinglish ↔ English synonym pairs (domain-specific)
+    const synonymGroups = [
+      ['yoga', 'yog', 'yoga'],
+      ['class', 'classes', 'batch', 'session', 'sessions'],
+      ['price', 'prices', 'pricing', 'fees', 'fee', 'cost', 'charges', 'rate', 'rates'],
+      ['timing', 'timings', 'time', 'samay', 'schedule'],
+      ['teacher', 'teachers', 'guru', 'guruji', 'instructor', 'sir', 'madam'],
+      ['meditation', 'dhyan', 'dhyana'],
+      ['wellness', 'swasthya', 'health'],
+      ['morning', 'subah', 'subha'],
+      ['evening', 'shaam', 'sham'],
+      ['location', 'jagah', 'address', 'pata', 'kahan'],
+      ['appointment', 'booking', 'slot', 'milna'],
+      ['cancel', 'cancellation', 'band', 'hata'],
+      ['reschedule', 'change', 'badal', 'badalna'],
+      ['today', 'aaj'],
+      ['tomorrow', 'kal', 'agle'],
+      ['open', 'khula', 'available', 'available'],
+      ['closed', 'band', 'chhuti', 'holiday'],
+    ];
+
     const expanded = new Set<string>();
     for (const word of words) {
       expanded.add(word);
-      // Basic suffix stripping
+
+      // Basic English suffix stripping
       if (word.endsWith('ers')) expanded.add(word.slice(0, -1)); // teachers → teacher
       if (word.endsWith('es')) expanded.add(word.slice(0, -2)); // classes → class
       if (word.endsWith('s') && !word.endsWith('ss')) expanded.add(word.slice(0, -1)); // timings → timing
       if (word.endsWith('ing')) expanded.add(word.slice(0, -3)); // teaching → teach
       if (word.endsWith('tion')) expanded.add(word.slice(0, -4)); // meditation → meditat
       if (word.endsWith('ness')) expanded.add(word.slice(0, -4)); // wellness → well
+
+      // Synonym expansion — add all synonyms if word matches any group
+      for (const group of synonymGroups) {
+        if (group.includes(word)) {
+          for (const synonym of group) {
+            expanded.add(synonym);
+          }
+        }
+      }
     }
     return Array.from(expanded).filter((w) => w.length > 2);
   }

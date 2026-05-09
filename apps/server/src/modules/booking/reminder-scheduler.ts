@@ -13,6 +13,7 @@
 import { prisma, ReminderType, ReminderStatus } from '@repo/database';
 import { getBookingRemindersQueue } from './queues.js';
 import { createModuleLogger } from '../../infra/logger.js';
+import { getTimePartsInTz, setTimeInTz, addDaysInTz } from '../../infra/date-utils.js';
 
 const log = createModuleLogger('booking:reminders');
 
@@ -188,16 +189,9 @@ function clampToBusinessHours(
   endStr: string,
   timezone: string,
 ): Date {
-  const formatter = new Intl.DateTimeFormat('en-US', {
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-    timeZone: timezone,
-  });
-  const currentTime = formatter.format(time);
+  const { hour: curH, minute: curM } = getTimePartsInTz(time, timezone);
   const [startH, startM] = startStr.split(':').map(Number);
   const [endH, endM] = endStr.split(':').map(Number);
-  const [curH, curM] = currentTime.split(':').map(Number);
 
   const curMinutes = curH * 60 + curM;
   const startMinutes = startH * 60 + startM;
@@ -207,13 +201,12 @@ function clampToBusinessHours(
     return time; // Within business hours
   }
 
-  // If before business hours, push to start
+  // If before business hours, push to start of business hours same day
   if (curMinutes < startMinutes) {
-    const diff = (startMinutes - curMinutes) * 60 * 1000;
-    return new Date(time.getTime() + diff);
+    return setTimeInTz(time, startH, startM, timezone);
   }
 
   // If after business hours, push to next day's start
-  const nextDayDiff = ((24 * 60 - curMinutes) + startMinutes) * 60 * 1000;
-  return new Date(time.getTime() + nextDayDiff);
+  const nextDay = addDaysInTz(time, 1, timezone);
+  return setTimeInTz(nextDay, startH, startM, timezone);
 }

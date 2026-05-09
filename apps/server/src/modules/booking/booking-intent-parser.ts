@@ -27,7 +27,7 @@ function getModel() {
 export type BookingStep = 'ASK_DATE' | 'ASK_TIME' | 'CONFIRM' | 'CANCEL_CONFIRM' | 'RESCHEDULE_DATE' | 'RESCHEDULE_TIME';
 
 export interface ParsedBookingIntent {
-  action: 'select_option' | 'provide_date' | 'provide_time' | 'confirm' | 'deny' | 'cancel_flow' | 'unknown';
+  action: 'select_option' | 'provide_date' | 'provide_time' | 'confirm' | 'deny' | 'cancel_flow' | 'show_slots' | 'change_date' | 'unknown';
   value?: string; // The extracted value (option number, date text, time text)
   raw: string;
 }
@@ -67,6 +67,7 @@ Examples:
 
   ASK_TIME: `You are parsing a user's reply during appointment slot selection.
 The user was shown numbered time slots (e.g., 1. 02:00 PM - 02:30 PM, 2. 03:00 PM, etc.)
+They may want to select a slot, see all available slots, change the date, or cancel.
 
 Parse the user's message and respond with EXACTLY one line:
 ACTION:VALUE
@@ -74,6 +75,8 @@ ACTION:VALUE
 Where ACTION is one of:
 - select_option:N (if they pick slot number N, or say "first", "third", etc.)
 - provide_time:TIME_TEXT (if they specify a time like "3pm", "afternoon", "morning slot")
+- show_slots (if they want to see all slots / other slots / more options)
+- change_date (if they want a different date / another day)
 - cancel_flow (if they want to stop/exit)
 - unknown
 
@@ -83,17 +86,23 @@ Examples:
 "teesra" → select_option:3
 "3pm" → provide_time:3pm
 "morning" → provide_time:morning
+"show all slots" → show_slots
+"other slots" → show_slots
+"sab dikhao" → show_slots
+"more options" → show_slots
+"different date" → change_date
+"another day" → change_date
 "leave it" → cancel_flow`,
 
   CONFIRM: `You are parsing a user's reply to confirm an appointment.
-The user was asked to confirm (Yes/No).
+The user was asked to confirm (Yes/No). They may also want to see other time slots.
 
 Parse the user's message and respond with EXACTLY one line:
 ACTION
 
 Where ACTION is one of:
 - confirm (if yes/ok/sure/haan/ha/book it/ji/theek hai/done)
-- deny (if no/nahi/change/different/naa/cancel this)
+- deny (if no/nahi/change/different/naa/cancel this/show other slots/other options/more slots/show all)
 - cancel_flow (if they want to exit entirely)
 - unknown
 
@@ -105,6 +114,11 @@ Examples:
 "no change it" → deny
 "2" → deny
 "nahi" → deny
+"show other slots" → deny
+"other options" → deny
+"show all available" → deny
+"more slots" → deny
+"aur dikhao" → deny
 "cancel" → cancel_flow`,
 
   CANCEL_CONFIRM: `Parse the user's reply to confirm cancellation.
@@ -142,6 +156,8 @@ function parseResponse(response: string, raw: string): ParsedBookingIntent {
   if (line === 'confirm') return { action: 'confirm', raw };
   if (line === 'deny') return { action: 'deny', raw };
   if (line === 'cancel_flow') return { action: 'cancel_flow', raw };
+  if (line === 'show_slots') return { action: 'show_slots', raw };
+  if (line === 'change_date') return { action: 'change_date', raw };
   if (line === 'unknown') return { action: 'unknown', raw };
 
   if (line.startsWith('select_option:')) {

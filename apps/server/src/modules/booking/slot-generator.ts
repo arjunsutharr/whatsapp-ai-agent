@@ -8,13 +8,20 @@
  * - Google Calendar events (if connected)
  *
  * NO pre-generation. All slots computed on-the-fly.
+ * ALL timezone operations use centralized date-utils.
  */
 
 import { prisma, AppointmentStatus } from '@repo/database';
 import type { TimeSlot, AvailabilityWindow } from './types.js';
+import {
+  getWeekdayInTz,
+  parseDateTimeInTz,
+  formatDateInTz,
+  parseDateInTz,
+} from '../../infra/date-utils.js';
 
 export interface SlotGeneratorOptions {
-  date: Date;                  // The date in business timezone (date only, no time)
+  date: Date;                  // A Date representing the day (in business timezone context)
   timezone: string;            // Business timezone e.g. "Asia/Kolkata"
   googleEvents?: { start: Date; end: Date }[]; // External calendar events
 }
@@ -25,12 +32,12 @@ export interface SlotGeneratorOptions {
 export async function generateSlots(options: SlotGeneratorOptions): Promise<TimeSlot[]> {
   const { date, timezone, googleEvents = [] } = options;
 
-  // 1. Check for exception day
-  const dateOnly = new Date(date);
-  dateOnly.setHours(0, 0, 0, 0);
-
+  // 1. Check for exception day — use business date string for lookup
+  const businessDateStr = formatDateInTz(date, timezone);
+  const exceptionDayDate = parseDateInTz(businessDateStr, 'UTC'); // Exception days stored as UTC midnight
+  
   const exceptionDay = await prisma.exceptionDay.findUnique({
-    where: { date: dateOnly },
+    where: { date: exceptionDayDate },
   });
 
   if (exceptionDay && !exceptionDay.isAvailable) {
@@ -49,8 +56,8 @@ export async function generateSlots(options: SlotGeneratorOptions): Promise<Time
       bufferMinutes: exceptionDay.bufferMinutes || 0,
     }];
   } else {
-    // Normal day — get rules for this weekday
-    const weekday = getWeekdayInTimezone(date, timezone);
+    // Normal day — get rules for this weekday (using business timezone)
+    const weekday = getWeekdayInTz(date, timezone);
     const rules = await prisma.availabilityRule.findMany({
       where: { weekday, isEnabled: true },
       orderBy: { startTime: 'asc' },
@@ -69,7 +76,7 @@ export async function generateSlots(options: SlotGeneratorOptions): Promise<Time
   // 3. Generate raw slots from windows
   const rawSlots: TimeSlot[] = [];
   for (const window of windows) {
-    const slots = generateSlotsFromWindow(date, window, timezone);
+    const slots = generateSlotsFromWindow(businessDateStr, window, timezone);
     rawSlots.push(...slots);
   }
 
@@ -113,27 +120,25 @@ export async function generateSlots(options: SlotGeneratorOptions): Promise<Time
 
 /**
  * Generate time slots from a single availability window.
+ * Uses parseDateTimeInTz for DST-safe timezone conversion.
  */
 function generateSlotsFromWindow(
-  date: Date,
+  businessDateStr: string,
   window: AvailabilityWindow,
   timezone: string,
 ): TimeSlot[] {
   const slots: TimeSlot[] = [];
 
-  const [startHour, startMin] = window.startTime.split(':').map(Number);
-  const [endHour, endMin] = window.endTime.split(':').map(Number);
-
-  // Create start/end in business timezone then convert to UTC
-  const windowStartLocal = setTimeInTimezone(date, startHour, startMin, timezone);
-  const windowEndLocal = setTimeInTimezone(date, endHour, endMin, timezone);
+  // Parse start/end times in business timezone → UTC
+  const windowStart = parseDateTimeInTz(businessDateStr, window.startTime, timezone);
+  const windowEnd = parseDateTimeInTz(businessDateStr, window.endTime, timezone);
 
   const slotMs = window.slotDurationMinutes * 60 * 1000;
   const bufferMs = window.bufferMinutes * 60 * 1000;
   const stepMs = slotMs + bufferMs;
 
-  let cursor = windowStartLocal.getTime();
-  const endMs = windowEndLocal.getTime();
+  let cursor = windowStart.getTime();
+  const endMs = windowEnd.getTime();
 
   while (cursor + slotMs <= endMs) {
     slots.push({
@@ -154,62 +159,4 @@ function hasOverlap(start: Date, end: Date, blockers: { start: Date; end: Date }
   return blockers.some(b => start < b.end && end > b.start);
 }
 
-/**
- * Get the weekday number (0-6) for a date in a specific timezone.
- */
-function getWeekdayInTimezone(date: Date, timezone: string): number {
-  const formatter = new Intl.DateTimeFormat('en-US', {
-    weekday: 'short',
-    timeZone: timezone,
-  });
-  const parts = formatter.formatToParts(date);
-  const weekdayStr = parts.find(p => p.type === 'weekday')?.value || '';
-
-  const map: Record<string, number> = {
-    Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6,
-  };
-  return map[weekdayStr] ?? date.getDay();
-}
-
-/**
- * Set a specific time on a date in a timezone, returning UTC Date.
- */
-function setTimeInTimezone(date: Date, hour: number, minute: number, timezone: string): Date {
-  // Format the date part in the target timezone
-  const dateFormatter = new Intl.DateTimeFormat('en-CA', {
-    timeZone: timezone,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  });
-  const dateStr = dateFormatter.format(date); // YYYY-MM-DD
-
-  // Build an ISO string in that timezone and parse
-  const pad = (n: number) => n.toString().padStart(2, '0');
-  const localStr = `${dateStr}T${pad(hour)}:${pad(minute)}:00`;
-
-  // Get timezone offset
-  const tempDate = new Date(localStr + 'Z'); // Treat as UTC temporarily
-  const utcFormatter = new Intl.DateTimeFormat('en-US', {
-    timeZone: timezone,
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  });
-  const utcParts = utcFormatter.formatToParts(tempDate);
-  const tzHour = parseInt(utcParts.find(p => p.type === 'hour')?.value || '0');
-  const tzMin = parseInt(utcParts.find(p => p.type === 'minute')?.value || '0');
-
-  // Calculate offset
-  const utcMinutes = tempDate.getUTCHours() * 60 + tempDate.getUTCMinutes();
-  const tzMinutes = tzHour * 60 + tzMin;
-  let offsetMs = (tzMinutes - utcMinutes) * 60 * 1000;
-
-  // Handle day boundary
-  if (offsetMs > 12 * 60 * 60 * 1000) offsetMs -= 24 * 60 * 60 * 1000;
-  if (offsetMs < -12 * 60 * 60 * 1000) offsetMs += 24 * 60 * 60 * 1000;
-
-  return new Date(tempDate.getTime() - offsetMs);
-}
-
-export { setTimeInTimezone, getWeekdayInTimezone };
+export { getWeekdayInTz };

@@ -8,6 +8,7 @@ import {
   type WASocket,
   type ConnectionState,
 } from '@whiskeysockets/baileys';
+import { prisma } from '@repo/database';
 import { createModuleLogger } from '../../infra/logger.js';
 import type { ConnectionStatus } from '@repo/shared';
 
@@ -35,10 +36,20 @@ export class WhatsAppClient {
   private isWarming = false;
   private warmupTimerId: NodeJS.Timeout | null = null;
   private latestQR: string | null = null;
-  private isManualDisconnect = false; // Prevents auto-reconnect during manual disconnect/reconnect
+  private isManualDisconnect = false;
+  // In-memory LID → phone mapping (populated by contacts.upsert)
+  private lidToPhoneMap = new Map<string, string>();
+  private identityService: any = null; // Injected after construction
 
   constructor(options: WhatsAppClientOptions) {
     this.options = options;
+  }
+
+  /**
+   * Inject IdentityService (called after construction to avoid circular deps).
+   */
+  setIdentityService(service: any): void {
+    this.identityService = service;
   }
 
   async connect(): Promise<void> {
@@ -82,6 +93,14 @@ export class WhatsAppClient {
           log.error({ error, messageId: msg.key.id }, 'Error processing message');
         }
       }
+    });
+
+    // Build LID → phone mapping from contacts
+    this.sock.ev.on('contacts.upsert', (contacts) => {
+      this.handleContactsUpsert(contacts);
+    });
+    this.sock.ev.on('contacts.update', (contacts) => {
+      this.handleContactsUpsert(contacts);
     });
   }
 
@@ -180,13 +199,75 @@ export class WhatsAppClient {
   getAccountInfo(): { phoneNumber: string; name: string; platform: string } | null {
     if (!this.sock?.user) return null;
     const { id, name } = this.sock.user;
-    // Baileys JID format: "919876543210:12@s.whatsapp.net"
     const phoneNumber = id.split(':')[0] || id.split('@')[0] || id;
     return {
       phoneNumber,
       name: name || 'Unknown',
       platform: 'WhatsApp',
     };
+  }
+
+  /**
+   * Get the resolved phone number for a LID from our in-memory mapping.
+   */
+  getPhoneForLid(lid: string): string | null {
+    // Try exact LID JID match
+    const phone = this.lidToPhoneMap.get(lid);
+    if (phone) return phone;
+    // Try without @lid suffix
+    const lidId = lid.split('@')[0];
+    return this.lidToPhoneMap.get(lidId) || null;
+  }
+
+  /**
+   * Get the full in-memory LID→phone map (for background reconciliation).
+   */
+  getLidToPhoneMap(): Map<string, string> {
+    return this.lidToPhoneMap;
+  }
+
+  /**
+   * Handle contacts.upsert/update — build in-memory LID→phone mapping
+   * and delegate to IdentityService for persistent Contact updates.
+   */
+  private handleContactsUpsert(contacts: any[]): void {
+    let resolved = 0;
+    for (const contact of contacts) {
+      try {
+        const contactId = contact.id || '';
+        const lid = contact.lid || contact.lidJid || '';
+        const phoneNumber = contact.phoneNumber || '';
+
+        // Case 1: Phone-based contact ID with a LID — map LID → phone
+        if (lid && contactId.endsWith('@s.whatsapp.net')) {
+          const phone = contactId.split('@')[0];
+          if (phone && /^\d{7,15}$/.test(phone)) {
+            this.lidToPhoneMap.set(lid, phone);
+            this.lidToPhoneMap.set(lid.split('@')[0], phone);
+            resolved++;
+          }
+        }
+
+        // Case 2: LID-based contact with phoneNumber field
+        if (contactId.endsWith('@lid') && phoneNumber && /^\d{7,15}$/.test(phoneNumber.replace(/\D/g, ''))) {
+          const cleanPhone = phoneNumber.replace(/\D/g, '');
+          this.lidToPhoneMap.set(contactId, cleanPhone);
+          this.lidToPhoneMap.set(contactId.split('@')[0], cleanPhone);
+          resolved++;
+        }
+      } catch { /* skip individual contact errors */ }
+    }
+
+    if (resolved > 0) {
+      log.info({ resolved, total: contacts.length, mapSize: this.lidToPhoneMap.size }, 'LID→phone mappings updated from contacts');
+    }
+
+    // Delegate to IdentityService for persistent Contact DB updates (async, non-blocking)
+    if (this.identityService) {
+      this.identityService.handleContactsSync(contacts).catch((err: any) => {
+        log.debug({ error: err?.message }, 'Identity service contacts sync failed (non-critical)');
+      });
+    }
   }
 
   async reconnect(): Promise<void> {

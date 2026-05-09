@@ -12,9 +12,11 @@ import {
 } from "@/components/ui/dialog";
 import {
   CalendarDays, Clock, User, Phone, CheckCircle, XCircle,
-  AlertTriangle, Plus, RefreshCw,
+  AlertTriangle, Plus, RefreshCw, Hash,
 } from "lucide-react";
 import Link from "next/link";
+
+const BUSINESS_TZ = "Asia/Kolkata";
 
 const STATUS_COLORS: Record<string, string> = {
   PENDING: "bg-amber-500/10 text-amber-400 border-amber-500/20",
@@ -44,7 +46,9 @@ export default function BookingPage() {
     if (!token) return;
     setLoading(true);
     try {
-      const today = new Date().toISOString().split("T")[0];
+      // Get today's date in business timezone (not UTC)
+      const todayFormatter = new Intl.DateTimeFormat('en-CA', { timeZone: BUSINESS_TZ });
+      const today = todayFormatter.format(new Date());
       const params: Record<string, string> = {};
 
       if (tab === "today") {
@@ -79,8 +83,10 @@ export default function BookingPage() {
 
   const handleCreate = async () => {
     try {
-      const startTimeUtc = new Date(`${createForm.date}T${createForm.startTime}:00`).toISOString();
-      const endTimeUtc = new Date(`${createForm.date}T${createForm.endTime}:00`).toISOString();
+      // Build ISO strings explicitly — form values are in business timezone
+      // Append timezone offset for IST (+05:30) to avoid browser-local interpretation
+      const startTimeUtc = new Date(`${createForm.date}T${createForm.startTime}:00+05:30`).toISOString();
+      const endTimeUtc = new Date(`${createForm.date}T${createForm.endTime}:00+05:30`).toISOString();
       await api.createAppointment(token, {
         customerName: createForm.customerName,
         phoneNumber: createForm.phoneNumber,
@@ -95,10 +101,10 @@ export default function BookingPage() {
   };
 
   const formatTime = (iso: string) =>
-    new Date(iso).toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit", hour12: true, timeZone: "Asia/Kolkata" });
+    new Date(iso).toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit", hour12: true, timeZone: BUSINESS_TZ });
 
   const formatDate = (iso: string) =>
-    new Date(iso).toLocaleDateString("en-IN", { weekday: "short", day: "numeric", month: "short", timeZone: "Asia/Kolkata" });
+    new Date(iso).toLocaleDateString("en-IN", { weekday: "short", day: "numeric", month: "short", timeZone: BUSINESS_TZ });
 
   return (
     <div className="space-y-6">
@@ -196,10 +202,14 @@ export default function BookingPage() {
                       <div>
                         <p className="font-medium">{apt.customerName}</p>
                         <div className="flex items-center gap-3 text-xs text-muted-foreground mt-1">
+                          {apt.shortId && (
+                            <span className="flex items-center gap-1 font-mono text-emerald-400"><Hash className="w-3 h-3" />{apt.shortId}</span>
+                          )}
                           <span className="flex items-center gap-1"><Phone className="w-3 h-3" />{apt.phoneNumber}</span>
                           <span className="flex items-center gap-1"><CalendarDays className="w-3 h-3" />{formatDate(apt.startTimeUtc)}</span>
                           <span className="flex items-center gap-1"><Clock className="w-3 h-3" />{formatTime(apt.startTimeUtc)} — {formatTime(apt.endTimeUtc)}</span>
                         </div>
+                        <p className="text-[10px] text-muted-foreground/50 font-mono mt-0.5">{apt.id}</p>
                       </div>
                     </div>
                     <div className="flex items-center gap-2">

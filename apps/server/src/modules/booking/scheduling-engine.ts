@@ -14,15 +14,34 @@
 
 import { prisma, AppointmentStatus, CalendarSyncStatus } from '@repo/database';
 import type Redis from 'ioredis';
+import crypto from 'crypto';
 import { generateSlots } from './slot-generator.js';
 import type { CreateAppointmentInput, BookingValidationResult, TimeSlot, BookingMetrics } from './types.js';
 import { createModuleLogger } from '../../infra/logger.js';
+import { utcMidnight } from '../../infra/date-utils.js';
 
 const log = createModuleLogger('booking:engine');
 
 const SLOT_LOCK_PREFIX = 'booking:lock:';
 const SLOT_RESERVATION_PREFIX = 'booking:reservation:';
 const BOOKING_COOLDOWN_PREFIX = 'booking:cooldown:';
+
+const SHORT_ID_PREFIX = '#';
+const SHORT_ID_LENGTH = 8;
+
+async function generateShortId(): Promise<string> {
+  for (let i = 0; i < 10; i++) {
+    const chars = crypto.randomBytes(SHORT_ID_LENGTH)
+      .toString('base64url')
+      .slice(0, SHORT_ID_LENGTH)
+      .toUpperCase();
+    const shortId = `${SHORT_ID_PREFIX}${chars}`;
+    const exists = await prisma.appointment.findUnique({ where: { shortId } });
+    if (!exists) return shortId;
+  }
+  // Fallback: timestamp-based
+  return `${SHORT_ID_PREFIX}${Date.now().toString(36).toUpperCase().slice(-SHORT_ID_LENGTH)}`;
+}
 
 // ============================
 // Slot Queries
@@ -84,6 +103,7 @@ export async function releaseReservation(redis: Redis, key: string): Promise<voi
 export async function validateBooking(
   input: CreateAppointmentInput,
   redis: Redis,
+  excludeAppointmentId?: string,
 ): Promise<BookingValidationResult> {
   const settings = await prisma.bookingSettings.findUnique({ where: { id: 'default' } });
 
@@ -105,12 +125,13 @@ export async function validateBooking(
   }
 
   // 4. Max active bookings per user
-  const maxActive = settings?.maxActivePerUser || 3;
+  const maxActive = settings?.maxActivePerUser || 1;
   const activeCount = await prisma.appointment.count({
     where: {
       phoneNumber: input.phoneNumber,
       status: { in: [AppointmentStatus.PENDING, AppointmentStatus.CONFIRMED] },
-      startTimeUtc: { gt: new Date() },
+      endTimeUtc: { gt: new Date() },
+      ...(excludeAppointmentId ? { id: { not: excludeAppointmentId } } : {}),
     },
   });
   if (activeCount >= maxActive) {
@@ -147,6 +168,7 @@ export async function validateBooking(
 export async function createAppointment(
   input: CreateAppointmentInput,
   redis: Redis,
+  excludeAppointmentId?: string,
 ): Promise<{ success: boolean; appointment?: any; error?: string }> {
   const lockKey = `${SLOT_LOCK_PREFIX}${input.startTimeUtc.toISOString()}`;
 
@@ -158,7 +180,7 @@ export async function createAppointment(
 
   try {
     // Validate
-    const validation = await validateBooking(input, redis);
+    const validation = await validateBooking(input, redis, excludeAppointmentId);
     if (!validation.valid) {
       return { success: false, error: validation.reason };
     }
@@ -194,6 +216,8 @@ export async function createAppointment(
       const settings = await tx.bookingSettings.findUnique({ where: { id: 'default' } });
       const status = settings?.requireApproval ? AppointmentStatus.PENDING : AppointmentStatus.CONFIRMED;
 
+      const shortId = await generateShortId();
+
       // Create appointment
       return tx.appointment.create({
         data: {
@@ -206,6 +230,7 @@ export async function createAppointment(
           notes: input.notes,
           createdBy: input.createdBy || 'customer',
           calendarSyncStatus: CalendarSyncStatus.PENDING,
+          shortId,
         },
       });
     });
@@ -288,6 +313,22 @@ export async function cancelAppointment(
       });
     });
 
+    // Delete from Google Calendar if synced
+    if (appointment.googleEventId) {
+      try {
+        const { getCalendarSyncQueue } = await import('./queues.js');
+        const calendarQueue = getCalendarSyncQueue();
+        await calendarQueue.add('sync', {
+          action: 'DELETE',
+          appointmentId,
+          googleEventId: appointment.googleEventId,
+        });
+      } catch {
+        // Non-critical — calendar delete failure shouldn't block cancellation
+        log.warn({ appointmentId }, 'Failed to queue calendar event deletion');
+      }
+    }
+
     await prisma.auditLog.create({
       data: {
         action: 'BOOKING_CANCELLED',
@@ -323,55 +364,84 @@ export async function rescheduleAppointment(
     return { success: false, error: 'Only pending or confirmed appointments can be rescheduled.' };
   }
 
-  // Create new appointment at new time
-  const result = await createAppointment({
-    customerName: existing.customerName,
-    phoneNumber: existing.phoneNumber,
-    startTimeUtc: newStartUtc,
-    endTimeUtc: newEndUtc,
-    timezone: existing.timezone,
-    notes: existing.notes || undefined,
-    createdBy: existing.createdBy as any,
-  }, redis);
-
-  if (!result.success) {
-    return result;
+  const lockKey = `${SLOT_LOCK_PREFIX}${newStartUtc.toISOString()}`;
+  const lockAcquired = await redis.set(lockKey, '1', 'EX', 10, 'NX');
+  if (!lockAcquired) {
+    return { success: false, error: 'This slot is currently being booked. Please try again.' };
   }
 
-  // Mark old as rescheduled
-  await prisma.$transaction(async (tx) => {
-    await tx.appointment.update({
-      where: { id: appointmentId },
-      data: { status: AppointmentStatus.RESCHEDULED },
+  try {
+    // Check for conflicts at the new time (exclude self)
+    const appointment = await prisma.$transaction(async (tx) => {
+      const conflicts = await tx.appointment.findMany({
+        where: {
+          startTimeUtc: { lt: newEndUtc },
+          endTimeUtc: { gt: newStartUtc },
+          status: { in: [AppointmentStatus.PENDING, AppointmentStatus.CONFIRMED] },
+          id: { not: appointmentId },
+        },
+      });
+
+      if (conflicts.length > 0) {
+        throw new Error('SLOT_TAKEN');
+      }
+
+      const blockedConflicts = await tx.blockedSlot.findMany({
+        where: {
+          startTimeUtc: { lt: newEndUtc },
+          endTimeUtc: { gt: newStartUtc },
+        },
+      });
+
+      if (blockedConflicts.length > 0) {
+        throw new Error('SLOT_BLOCKED');
+      }
+
+      // Update the appointment in-place
+      const updated = await tx.appointment.update({
+        where: { id: appointmentId },
+        data: {
+          startTimeUtc: newStartUtc,
+          endTimeUtc: newEndUtc,
+          calendarSyncStatus: CalendarSyncStatus.PENDING,
+        },
+      });
+
+      // Cancel old reminders
+      await tx.appointmentReminder.updateMany({
+        where: { appointmentId, status: 'SCHEDULED' },
+        data: { status: 'CANCELLED' },
+      });
+
+      return updated;
     });
 
-    // Link new to old
-    await tx.appointment.update({
-      where: { id: result.appointment!.id },
-      data: { rescheduledFromId: appointmentId },
-    });
-
-    // Cancel old reminders
-    await tx.appointmentReminder.updateMany({
-      where: { appointmentId, status: 'SCHEDULED' },
-      data: { status: 'CANCELLED' },
-    });
-  });
-
-  await prisma.auditLog.create({
-    data: {
-      action: 'BOOKING_RESCHEDULED',
-      details: {
-        oldAppointmentId: appointmentId,
-        newAppointmentId: result.appointment!.id,
-        newStartTimeUtc: newStartUtc.toISOString(),
+    await prisma.auditLog.create({
+      data: {
+        action: 'BOOKING_RESCHEDULED',
+        details: {
+          appointmentId,
+          oldStartTimeUtc: existing.startTimeUtc.toISOString(),
+          newStartTimeUtc: newStartUtc.toISOString(),
+        },
+        performedBy: 'customer',
       },
-      performedBy: 'customer',
-    },
-  });
+    });
 
-  log.info({ oldId: appointmentId, newId: result.appointment!.id }, 'Appointment rescheduled');
-  return { success: true, appointment: result.appointment };
+    log.info({ appointmentId }, 'Appointment rescheduled');
+    return { success: true, appointment };
+  } catch (err: any) {
+    if (err.message === 'SLOT_TAKEN') {
+      return { success: false, error: 'This slot has just been booked by someone else. Please choose another.' };
+    }
+    if (err.message === 'SLOT_BLOCKED') {
+      return { success: false, error: 'This time slot is blocked. Please choose another.' };
+    }
+    log.error({ error: err.message, appointmentId }, 'Failed to reschedule appointment');
+    return { success: false, error: 'Failed to reschedule. Please try again.' };
+  } finally {
+    await redis.del(lockKey);
+  }
 }
 
 // ============================
@@ -438,10 +508,8 @@ export async function unblockSlot(id: string): Promise<{ success: boolean }> {
 
 export async function getBookingMetrics(): Promise<BookingMetrics> {
   const now = new Date();
-  const todayStart = new Date(now);
-  todayStart.setHours(0, 0, 0, 0);
-  const todayEnd = new Date(now);
-  todayEnd.setHours(23, 59, 59, 999);
+  const todayStart = utcMidnight(now);
+  const todayEnd = new Date(todayStart.getTime() + 24 * 60 * 60 * 1000 - 1);
 
   const [
     totalBookings,
@@ -520,4 +588,29 @@ export async function getCustomerAppointments(phoneNumber: string) {
     },
     orderBy: { startTimeUtc: 'asc' },
   });
+}
+
+/**
+ * Find appointments by Contact ID (primary) with phone fallback (backward compat).
+ * This is the preferred method — avoids LID/phone mismatch issues.
+ */
+export async function getCustomerAppointmentsByContact(
+  contactId: string | null,
+  phoneNumber: string,
+) {
+  // Primary: search by contactId
+  if (contactId) {
+    const byContact = await prisma.appointment.findMany({
+      where: {
+        contactId,
+        status: { in: [AppointmentStatus.PENDING, AppointmentStatus.CONFIRMED] },
+        startTimeUtc: { gt: new Date() },
+      },
+      orderBy: { startTimeUtc: 'asc' },
+    });
+    if (byContact.length > 0) return byContact;
+  }
+
+  // Fallback: search by phone (for old bookings without contactId)
+  return getCustomerAppointments(phoneNumber);
 }

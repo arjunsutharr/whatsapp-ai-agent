@@ -62,13 +62,18 @@ export class IntentClassifier {
       return { intent: 'greeting', confidence: 0.95, keywords: [] };
     }
 
-    // 9. FAQ — question patterns
+    // 9. General help / support request — common Hindi/Hinglish/English help phrases
+    if (this.checkGeneralHelp(lower)) {
+      return { intent: 'faq', confidence: 0.8, keywords: this.extractTopKeywords(words, 3) };
+    }
+
+    // 10. FAQ — question patterns
     if (this.checkFAQ(lower)) {
       return { intent: 'faq', confidence: 0.75, keywords: this.extractTopKeywords(words, 3) };
     }
 
-    // 10. General — fallback
-    return { intent: 'general', confidence: 0.5, keywords: this.extractTopKeywords(words, 3) };
+    // 11. General — fallback
+    return { intent: 'general', confidence: 0.6, keywords: this.extractTopKeywords(words, 3) };
   }
 
   /**
@@ -118,7 +123,9 @@ export class IntentClassifier {
       /\b(talk|speak|connect)\b.*(human|person|agent|someone|team|manager)/,
       /\b(customer\s*(care|service|support))\b/,
       /\b(real\s*person|not\s*a?\s*bot)\b/,
-      /\b(insaan|vyakti|kisi\s*se\s*baat)\b/,
+      /\b(insaan|vyakti|kisi\s*se\s*baat|kisi\s*se\s*milwao|kisi\s*ko\s*bhejo)\b/,
+      /\b(help\s*chahiye\s*(urgent|jaldi|abhi)|urgent\s*help)\b/,
+      /\b(manager\s*se|boss\s*se|owner\s*se)\b.*(baat|milwao|connect)/,
     ];
     if (patterns.some((p) => p.test(text))) {
       return { intent: 'human_support', confidence: 0.95, keywords: ['escalation'] };
@@ -155,7 +162,7 @@ export class IntentClassifier {
   private checkRefund(text: string): IntentResult | null {
     const patterns = [
       /\b(refund|money\s*back|cancel\s*(my|the)?\s*(plan|subscription|membership)|charg(e|ed)\s*wrong)\b/,
-      /\b(paisa\s*wapas|vapas|cancel)\b/,
+      /\b(paisa\s*wapas|vapas)\b/,
     ];
     if (patterns.some((p) => p.test(text))) {
       return { intent: 'refund', confidence: 0.9, keywords: ['refund'] };
@@ -168,18 +175,27 @@ export class IntentClassifier {
   }
 
   private checkBooking(text: string): boolean {
-    return /\b(book|appointment|join|register|enroll|slot|batch|schedule|timing|samay|class|classes|reschedule|available|availability|milna|milega|time.*milega|appointment.*book|book.*appointment|cancel.*appointment|appointment.*cancel|my.*appointment|mera.*appointment|kab.*mil|slot.*available|free.*slot)\b/.test(text);
+    return /\b(book|appointment|join|register|enroll|slot|batch|schedule|timing|samay|class|classes|reschedule|available|availability|milna|milega|time.*milega|appointment.*book|book.*appointment|cancel.*appointment|appointment.*cancel|my.*appointment|mera.*appointment|kab.*mil|slot.*available|free.*slot|want.*talk|want.*meet|want.*consult|want.*visit|want.*come|want.*discuss|baat.*karni|milna.*hai|aana.*chahta|consultation|consult|meet.*you|visit.*you|talk.*to.*you|come.*there|session|can.*i.*come|i.*want.*to.*come|cancel\s*(it|that|this|those|them|karo|kar\s*do|booking)(\s+too)?|hata\s*do|cancel\s*kar\s*dijiye)\b/.test(text);
   }
 
   private checkGreeting(text: string, words: string[]): boolean {
     return (
-      /^(hi|hello|hey|namaste|namaskar|good\s*(morning|evening|afternoon))\b/i.test(text) &&
+      /^(hi|hello|hey|hii+|namaste|namaskar|hola|good\s*(morning|evening|afternoon|night)|shubh|suprabhat)\b/i.test(text) &&
       words.length <= 4
     );
   }
 
+  /**
+   * Detect general help/support requests in English, Hindi, and Hinglish.
+   * These are messages where the user is asking for assistance but not
+   * escalating to a human or making a specific complaint.
+   */
+  private checkGeneralHelp(text: string): boolean {
+    return /\b(help|madad|sahayata|sahara|chahiye|chaiye|zaroorat|jaroorat|guide|batao|bataiye|batayen|samjhao|samjhaiye|jaankari|jankari|information|assist|guidance|support|need\s*help|help\s*(me|karo|kariye|kar\s*do|chahiye|chaiye)|mujhe.*help|mujhe.*madad|madad\s*(chahiye|chaiye|karo|kariye|kar\s*do)|kuch\s*(puchna|janna)|i\s*need|can\s*you\s*help|please\s*help|help\s*please|kya\s*kar\s*sakte|kya.*bata\s*sakte)\b/.test(text);
+  }
+
   private checkFAQ(text: string): boolean {
-    return /\b(what|who|how|where|when|why|tell\s*me|kya|kaun|kaise|kahan|owner|founder|runs|running|started|behind|chalata|malik)\b/.test(text);
+    return /\b(what|who|how|where|when|why|tell\s*me|kya|kaun|kaise|kahan|kab|kidhar|owner|founder|runs|running|started|behind|chalata|malik|konsa|kaisa|kitna|kitne|batao|bataiye)\b/.test(text);
   }
 
   /**

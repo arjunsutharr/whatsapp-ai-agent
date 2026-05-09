@@ -37,6 +37,34 @@ enum MessageType {
 }
 
 // ============================================
+// Identity
+// ============================================
+
+model Contact {
+  id                   String   @id @default(cuid())
+  whatsappIdentity     String   @unique          // Primary WhatsApp identifier (LID or phone-based JID number)
+  identityType         String   @default("UNKNOWN") // LID | PHONE_JID | UNKNOWN
+  phoneNumber          String?                    // Real phone number (resolved when possible)
+  phoneConfidence      String   @default("UNRESOLVED") // VERIFIED | RESOLVED | INFERRED | UNRESOLVED
+  phoneResolvedAt      DateTime?                  // When phone was last resolved
+  phoneResolutionSource String?                   // contacts_upsert | remote_jid_alt | signal_repo | manual
+  whatsappUsername     String?                    // WhatsApp push name (display only — never use for identity)
+  primaryJid           String?                    // Full primary JID for routing (e.g. 68234246115380@lid)
+  lastSeenJid          String?                    // Last JID seen in a message (for debugging/migration)
+  preferredContactMethod String @default("WHATSAPP_ONLY") // WHATSAPP_ONLY | PHONE | BOTH
+  lastIdentitySyncAt   DateTime?                  // Last background reconciliation attempt
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+
+  chats        Chat[]
+  appointments Appointment[]
+
+  @@index([phoneNumber])
+  @@index([whatsappIdentity])
+  @@index([phoneConfidence])
+}
+
+// ============================================
 // Core Models
 // ============================================
 
@@ -44,6 +72,7 @@ model Chat {
   id                  String     @id @default(cuid())
   phoneNumber         String     @unique
   remoteJid           String?    // Full WhatsApp JID (e.g. 919876543210@s.whatsapp.net or 68234246115380@lid)
+  contactId           String?    // Link to Contact identity profile
   customerName        String?
   status              ChatStatus @default(AI_ACTIVE)
   aiPausedUntil       DateTime?
@@ -62,9 +91,11 @@ model Chat {
   summaryMessageCount Int        @default(0) // Messages at time of last summary
   conversationMode    String?    // faq | booking | support | escalation — used for prompt routing
   botNumber           String?    // The bot's WhatsApp number that owns this chat
+  resolvedPhoneNumber String?    // Real phone number resolved from LID
   createdAt           DateTime   @default(now())
   updatedAt           DateTime   @updatedAt
 
+  contact   Contact?  @relation(fields: [contactId], references: [id])
   messages  Message[]
   aiLogs    AiLog[]
   auditLogs AuditLog[]
@@ -74,6 +105,7 @@ model Chat {
   @@index([status])
   @@index([lastActivityAt])
   @@index([botNumber])
+  @@index([contactId])
 }
 
 model Message {
@@ -364,8 +396,10 @@ model ExceptionDay {
 
 model Appointment {
   id                  String              @id @default(cuid())
+  shortId             String?             @unique // User-friendly booking ID (e.g., "SPD-A1B2C3")
+  contactId           String?             // Link to Contact identity profile
   customerName        String
-  phoneNumber         String
+  phoneNumber         String              // Best-known phone (may be LID if unresolved)
   startTimeUtc        DateTime
   endTimeUtc          DateTime
   timezone            String              @default("Asia/Kolkata")
@@ -379,9 +413,11 @@ model Appointment {
   createdAt           DateTime            @default(now())
   updatedAt           DateTime            @updatedAt
 
+  contact   Contact?  @relation(fields: [contactId], references: [id])
   reminders AppointmentReminder[]
 
   @@index([phoneNumber])
+  @@index([contactId])
   @@index([startTimeUtc])
   @@index([status])
   @@index([calendarSyncStatus])

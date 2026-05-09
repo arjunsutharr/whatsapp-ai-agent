@@ -2,6 +2,7 @@ import { Router, type Request, type Response } from 'express';
 import { prisma, ChatStatus } from '@repo/database';
 import { authMiddleware } from '../middleware/auth.js';
 import { asyncHandler } from '../middleware/validate.js';
+import { utcMidnight } from '../../../infra/date-utils.js';
 
 const router = Router();
 router.use(authMiddleware);
@@ -9,7 +10,7 @@ router.use(authMiddleware);
 // Dashboard statistics
 router.get('/stats', asyncHandler(async (_req: Request, res: Response) => {
   const now = new Date();
-  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const today = utcMidnight();
   const yesterday = new Date(today.getTime() - 24 * 60 * 60 * 1000);
 
   const botFilter: any = {};
@@ -68,8 +69,7 @@ router.get('/stats', asyncHandler(async (_req: Request, res: Response) => {
 // Dashboard metrics (charts data)
 router.get('/metrics', asyncHandler(async (req: Request, res: Response) => {
   const days = parseInt(req.query.days as string) || 7;
-  const startDate = new Date();
-  startDate.setDate(startDate.getDate() - days);
+  const startDate = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
 
   // Use raw SQL for proper date grouping — Prisma groupBy on DateTime
   // groups by exact timestamp which is useless for charts

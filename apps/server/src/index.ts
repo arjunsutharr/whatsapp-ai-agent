@@ -374,11 +374,17 @@ async function main() {
     );
   });
 
-  // ===== Periodic Tasks =====
+  // ===== Periodic Tasks (centralized cron) =====
+  const { CronScheduler } = await import('./infra/cron-scheduler.js');
+  const cron = new CronScheduler();
 
-  // Stale conversation reset — every hour, reset idle HUMAN_ACTIVE chats back to AI_ACTIVE
-  const staleResetInterval = setInterval(async () => {
-    try {
+  // 1. Stale conversation reset — every 1 hour
+  //    Reset idle HUMAN_ACTIVE chats back to AI_ACTIVE
+  cron.register({
+    name: 'stale-chat-reset',
+    intervalMs: 60 * 60 * 1000, // 1 hour
+    runOnStartup: false, // Not needed at startup
+    fn: async () => {
       const settings = await prisma.settings.findUnique({ where: { id: 'default' } });
       const staleHours = settings?.staleResetHours || 24;
       const cutoff = new Date(Date.now() - staleHours * 60 * 60 * 1000);
@@ -397,10 +403,8 @@ async function main() {
       if (staleChats.count > 0) {
         log.info({ count: staleChats.count, staleHours }, 'Reset stale HUMAN_ACTIVE chats to AI_ACTIVE');
       }
-    } catch (err) {
-      log.warn({ error: err instanceof Error ? err.message : String(err) }, 'Stale reset task failed');
-    }
-  }, 60 * 60 * 1000); // Every hour
+    },
+  });
 
   // ===== Initialize Booking System =====
   const { initBookingQueues, closeBookingQueues } = await import('./modules/booking/queues.js');
@@ -412,57 +416,54 @@ async function main() {
   const calendarSyncWorker = startCalendarSyncWorker(redis);
   log.info('📅 Booking system initialized (queues + workers)');
 
-  // Rolling reminder scheduler — every 30 minutes + run immediately on startup
-  scheduleUpcomingReminders().then(count => {
-    if (count > 0) log.info({ count }, '📅 Startup: scheduled pending reminders');
-  }).catch(err => {
-    log.warn({ error: err instanceof Error ? err.message : String(err) }, 'Startup reminder scheduling failed');
+  // 2. Rolling reminder scheduler — every 15 minutes + startup
+  //    Catches new bookings within the 48h window promptly
+  cron.register({
+    name: 'reminder-scheduler',
+    intervalMs: 30 * 60 * 1000, // 30 minutes
+    runOnStartup: true,
+    fn: async () => {
+      const count = await scheduleUpcomingReminders();
+      if (count > 0) log.info({ count }, '📅 Scheduled pending reminders');
+    },
   });
 
-  const reminderCronInterval = setInterval(async () => {
-    try {
-      await scheduleUpcomingReminders();
-    } catch (err) {
-      log.warn({ error: err instanceof Error ? err.message : String(err) }, 'Rolling reminder scheduling failed');
-    }
-  }, 30 * 60 * 1000);
-
-  // Auto-complete past appointments — every hour + run on startup
+  // 3. Auto-complete past appointments — once daily at 12:00 AM + startup
   const { autoCompletePastAppointments } = await import('./modules/booking/scheduling-engine.js');
-  autoCompletePastAppointments().then(count => {
-    if (count > 0) log.info({ count }, '✅ Startup: auto-completed past appointments');
-  }).catch(() => { /* non-critical */ });
-
-  // Schedule auto-complete at 12:00 AM daily (business timezone)
   const { msUntilNextTime, getBusinessTimezone } = await import('./infra/date-utils.js');
   const bizTz = await getBusinessTimezone();
   const msUntilMidnight = msUntilNextTime(0, 0, bizTz);
 
-  let autoCompleteCronTimeout: ReturnType<typeof setTimeout>;
-  const runAutoComplete = async () => {
-    try {
+  cron.register({
+    name: 'auto-complete-appointments',
+    intervalMs: 24 * 60 * 60 * 1000, // 24 hours (repeats daily after first midnight run)
+    initialDelayMs: msUntilMidnight,
+    runOnStartup: true, // Also run once at startup to catch any missed
+    fn: async () => {
       const count = await autoCompletePastAppointments();
-      if (count > 0) log.info({ count }, '✅ Auto-completed past appointments (midnight cron)');
-    } catch (err) {
-      log.warn({ error: err instanceof Error ? err.message : String(err) }, 'Auto-complete cron failed');
-    }
-    autoCompleteCronTimeout = setTimeout(runAutoComplete, 24 * 60 * 60 * 1000);
-  };
-  autoCompleteCronTimeout = setTimeout(runAutoComplete, msUntilMidnight);
-  log.info({ msUntilMidnight, hours: (msUntilMidnight / 3600000).toFixed(1) }, '🕛 Auto-complete scheduled for midnight IST');
+      if (count > 0) log.info({ count }, '✅ Auto-completed past appointments');
+    },
+  });
 
-  // Identity reconciliation — every 30 minutes, re-attempt phone resolution for unresolved contacts
-  const identityReconInterval = setInterval(async () => {
-    try {
+  // 4. Identity reconciliation — every 2 hours
+  //    Re-attempt phone resolution for unresolved LID contacts.
+  //    Low priority: LID mappings rarely change, 2h is sufficient.
+  cron.register({
+    name: 'identity-reconciliation',
+    intervalMs: 2 * 60 * 60 * 1000, // 2 hours (was 30 min — way too frequent)
+    runOnStartup: false, // Startup already resolves during message handling
+    fn: async () => {
       const lidMap = whatsappClient.getLidToPhoneMap?.() || new Map<string, string>();
       const resolved = await identityService.reconcileUnresolved(lidMap);
       if (resolved > 0) {
         log.info({ resolved }, '🔄 Identity reconciliation: resolved new phone numbers');
       }
-    } catch (err) {
-      log.warn({ error: err instanceof Error ? err.message : String(err) }, 'Identity reconciliation failed');
-    }
-  }, 30 * 60 * 1000); // Every 30 minutes
+    },
+  });
+
+  // Start all cron tasks
+  await cron.start();
+  log.info({ msUntilMidnight, hours: (msUntilMidnight / 3600000).toFixed(1) }, '🕛 Auto-complete scheduled for midnight');
 
   // ===== Graceful Shutdown =====
   initGracefulShutdown();
@@ -470,7 +471,7 @@ async function main() {
   onShutdown(async () => { log.info('Disconnecting WhatsApp...'); await whatsappClient.disconnect(); });
   onShutdown(async () => { log.info('Cleaning up SSE...'); sseManager.cleanup(); });
   onShutdown(async () => { log.info('Cleaning up batcher...'); batcher.cleanup(); });
-  onShutdown(async () => { log.info('Stopping periodic tasks...'); clearInterval(staleResetInterval); clearInterval(reminderCronInterval); clearTimeout(autoCompleteCronTimeout); clearInterval(identityReconInterval); });
+  onShutdown(async () => { log.info('Stopping cron tasks...'); cron.stop(); });
   onShutdown(async () => { log.info('Closing booking workers...'); await reminderWorker.close(); await calendarSyncWorker.close(); await closeBookingQueues(); });
   onShutdown(async () => { log.info('Closing Redis...'); redis.disconnect(); });
   onShutdown(async () => { log.info('Closing database...'); await prisma.$disconnect(); });

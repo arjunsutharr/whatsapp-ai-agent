@@ -134,7 +134,7 @@ Categories: booking, greeting, faq, pricing, complaint, refund, human_support, s
 "spam" = gibberish/ads
 "general" = none of the above
 
-Message: "${text.slice(0, 200)}"
+Message: "${text.slice(0, 200).replace(/["""]/g, "'").replace(/\n/g, ' ')}"
 
 Respond with ONLY the category name, nothing else.`;
 

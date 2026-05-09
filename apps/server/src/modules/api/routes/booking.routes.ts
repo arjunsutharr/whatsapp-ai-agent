@@ -7,7 +7,9 @@
 
 import { Router } from 'express';
 import { prisma, AppointmentStatus } from '@repo/database';
+import { createAppointmentSchema, updateAppointmentStatusSchema, rescheduleAppointmentSchema, blockSlotSchema } from '@repo/shared';
 import { authMiddleware } from '../middleware/auth.js';
+import { validate } from '../middleware/validate.js';
 import * as engine from '../../booking/scheduling-engine.js';
 import * as gcal from '../../booking/google-calendar.js';
 import { getCalendarSyncQueue } from '../../booking/queues.js';
@@ -101,14 +103,9 @@ router.get('/appointments/:id', async (req, res) => {
   }
 });
 
-router.post('/appointments', async (req, res) => {
+router.post('/appointments', validate(createAppointmentSchema), async (req, res) => {
   try {
-    const { customerName, phoneNumber, startTimeUtc, endTimeUtc, timezone, notes, createdBy } = req.body;
-
-    if (!customerName || !phoneNumber || !startTimeUtc || !endTimeUtc) {
-      res.status(400).json({ success: false, error: 'customerName, phoneNumber, startTimeUtc, endTimeUtc required' });
-      return;
-    }
+    const { customerName, phoneNumber, startTimeUtc, endTimeUtc, timezone, notes, createdBy } = (req as any).validatedBody;
 
     const redis = getRedis();
     if (!redis) {
@@ -151,24 +148,21 @@ router.post('/appointments', async (req, res) => {
   }
 });
 
-router.patch('/appointments/:id', async (req, res) => {
+router.patch('/appointments/:id', validate(updateAppointmentStatusSchema), async (req, res) => {
   try {
-    const { status } = req.body;
-    if (!status || !Object.values(AppointmentStatus).includes(status)) {
-      res.status(400).json({ success: false, error: 'Valid status required' });
-      return;
-    }
+    const id = req.params.id as string;
+    const { status } = (req as any).validatedBody;
 
     if (status === AppointmentStatus.CANCELLED) {
-      const result = await engine.cancelAppointment(req.params.id, 'admin');
+      const result = await engine.cancelAppointment(id, 'admin');
       if (!result.success) {
         res.status(400).json(result);
         return;
       }
 
       // Cancel reminders and calendar event
-      await cancelReminders(req.params.id);
-      const appointment = await engine.getAppointmentById(req.params.id);
+      await cancelReminders(id);
+      const appointment = await engine.getAppointmentById(id);
       if (appointment?.googleEventId) {
         try {
           const calendarQueue = getCalendarSyncQueue();
@@ -183,20 +177,17 @@ router.patch('/appointments/:id', async (req, res) => {
       return;
     }
 
-    const result = await engine.updateAppointmentStatus(req.params.id, status);
+    const result = await engine.updateAppointmentStatus(id, status);
     res.json(result);
   } catch (err: any) {
     res.status(500).json({ success: false, error: 'Failed to update appointment' });
   }
 });
 
-router.post('/appointments/:id/reschedule', async (req, res) => {
+router.post('/appointments/:id/reschedule', validate(rescheduleAppointmentSchema), async (req, res) => {
   try {
-    const { newStartTimeUtc, newEndTimeUtc } = req.body;
-    if (!newStartTimeUtc || !newEndTimeUtc) {
-      res.status(400).json({ success: false, error: 'newStartTimeUtc and newEndTimeUtc required' });
-      return;
-    }
+    const id = req.params.id as string;
+    const { startTimeUtc: newStartTimeUtc, endTimeUtc: newEndTimeUtc } = (req as any).validatedBody;
 
     const redis = getRedis();
     if (!redis) {
@@ -205,7 +196,7 @@ router.post('/appointments/:id/reschedule', async (req, res) => {
     }
 
     const result = await engine.rescheduleAppointment(
-      req.params.id,
+      id,
       new Date(newStartTimeUtc),
       new Date(newEndTimeUtc),
       redis,
@@ -369,13 +360,9 @@ router.get('/blocked-slots', async (_req, res) => {
   }
 });
 
-router.post('/blocked-slots', async (req, res) => {
+router.post('/blocked-slots', validate(blockSlotSchema), async (req, res) => {
   try {
-    const { startTimeUtc, endTimeUtc, reason } = req.body;
-    if (!startTimeUtc || !endTimeUtc) {
-      res.status(400).json({ success: false, error: 'startTimeUtc and endTimeUtc required' });
-      return;
-    }
+    const { startTimeUtc, endTimeUtc, reason } = (req as any).validatedBody;
     const result = await engine.blockSlot(new Date(startTimeUtc), new Date(endTimeUtc), reason);
     res.status(201).json({ success: true, data: result.blockedSlot });
   } catch (err: any) {

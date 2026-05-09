@@ -148,12 +148,14 @@ export function validateMessage(
   // Extract alternate JID (Baileys provides remoteJidAlt when primary is LID)
   const remoteJidAlt = (key as any).remoteJidAlt || null;
 
+  // Cap message length to prevent token cost amplification attacks
+  const MAX_MESSAGE_LENGTH = 2000;
   return {
     remoteJid,
     remoteJidAlt,
     phoneNumber,
     messageId: key.id || '',
-    text: text.trim(),
+    text: text.trim().slice(0, MAX_MESSAGE_LENGTH),
     fromMe: key.fromMe || false,
     timestamp: typeof msg.messageTimestamp === 'number'
       ? msg.messageTimestamp

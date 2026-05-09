@@ -33,6 +33,15 @@ export interface ParsedBookingIntent {
   raw: string;
 }
 
+/** Sanitize user input before embedding in AI prompts to prevent injection */
+function sanitizeForPrompt(input: string): string {
+  return input
+    .replace(/["""]/g, "'")  // Neutralize quote escapes
+    .replace(/\n/g, ' ')     // Flatten newlines (prevents instruction injection)
+    .replace(/\r/g, '')      // Remove carriage returns
+    .slice(0, 200);          // Cap length to prevent token abuse
+}
+
 async function getStepPrompts(): Promise<Record<BookingStep, string>> {
   const tz = await getBusinessTimezone();
   const p = getDayPartsInTz(new Date(), tz);
@@ -160,7 +169,8 @@ export async function parseBookingIntent(
 ): Promise<ParsedBookingIntent> {
   try {
     const stepPrompts = await getStepPrompts();
-    const prompt = `${stepPrompts[step]}\n\nUser message: "${userMessage}"\n\nRespond with ONLY the ACTION:VALUE line, nothing else.`;
+    const safe = sanitizeForPrompt(userMessage);
+    const prompt = `${stepPrompts[step]}\n\nUser message: "${safe}"\n\nRespond with ONLY the ACTION:VALUE line, nothing else.`;
 
     const result = await getModel().generateContent(prompt);
     const response = result.response.text().trim();

@@ -119,3 +119,32 @@ export const auditLogQuerySchema = paginationSchema.extend({
   startDate: z.string().datetime().optional(),
   endDate: z.string().datetime().optional(),
 });
+
+// ============================================
+// Booking Validators
+// ============================================
+
+export const createAppointmentSchema = z.object({
+  customerName: z.string().min(2, 'Name too short').max(100, 'Name too long'),
+  phoneNumber: z.string().min(10).max(15),
+  startTimeUtc: z.string().datetime('Invalid start time'),
+  endTimeUtc: z.string().datetime('Invalid end time'),
+  timezone: z.string().max(50).optional(),
+  notes: z.string().max(500).optional().nullable(),
+  createdBy: z.string().max(50).optional(),
+});
+
+export const updateAppointmentStatusSchema = z.object({
+  status: z.enum(['PENDING', 'CONFIRMED', 'CANCELLED', 'COMPLETED', 'NO_SHOW']),
+});
+
+export const rescheduleAppointmentSchema = z.object({
+  startTimeUtc: z.string().datetime('Invalid start time'),
+  endTimeUtc: z.string().datetime('Invalid end time'),
+});
+
+export const blockSlotSchema = z.object({
+  startTimeUtc: z.string().datetime('Invalid start time'),
+  endTimeUtc: z.string().datetime('Invalid end time'),
+  reason: z.string().max(200).optional(),
+});

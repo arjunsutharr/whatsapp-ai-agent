@@ -41,6 +41,36 @@ const log = createModuleLogger('booking:ai-handler');
 const BOOKING_STATE_PREFIX = 'booking:conv:';
 const STATE_TTL = 600; // 10 minutes
 
+/**
+ * Centralized admin notification with phone validation.
+ * Prevents customer data leaking to wrong numbers if misconfigured.
+ */
+async function notifyAdmin(message: string): Promise<void> {
+  try {
+    const { getWhatsAppClient } = await import('../../infra/service-registry.js');
+    const waClient = getWhatsAppClient();
+    if (!waClient || !waClient.isReady()) return;
+
+    const sock = waClient.getSocket();
+    if (!sock) return;
+
+    const settings = await prisma.bookingSettings.findUnique({ where: { id: 'default' } });
+    const adminPhone = process.env.ADMIN_WHATSAPP_NUMBER || settings?.adminWhatsappNumber;
+
+    if (!adminPhone || !/^\d{10,15}$/.test(adminPhone)) {
+      log.warn({ adminPhone: adminPhone ? '[REDACTED]' : 'unset' }, 'Invalid admin phone — skipping notification');
+      return;
+    }
+
+    let adminJid = adminPhone;
+    if (adminJid.length === 10 && /^\d+$/.test(adminJid)) adminJid = `91${adminJid}`;
+
+    await sock.sendMessage(`${adminJid}@s.whatsapp.net`, { text: message });
+  } catch (err) {
+    log.warn({ err }, 'Failed to send admin notification');
+  }
+}
+
 // ============================
 // State Management (Redis)
 // ============================
@@ -651,7 +681,8 @@ async function handleNameCollection(
   state: BookingConversationState,
   redis: Redis,
 ): Promise<BookingResponse> {
-  const name = text.trim();
+  // Sanitize: strip HTML/JS special chars to prevent XSS in dashboard
+  const name = text.trim().replace(/[<>"'&]/g, '').slice(0, 100);
 
   // Validate using the shared helper
   if (!isValidName(name)) {
@@ -782,24 +813,8 @@ async function handleConfirmation(
     } catch { /* non-critical */ }
 
     // Notify admin immediately
-    try {
-      const { getWhatsAppClient } = await import('../../infra/service-registry.js');
-      const waClient = getWhatsAppClient();
-      if (waClient && waClient.isReady()) {
-        const sock = waClient.getSocket();
-        const settingsForAdmin = await prisma.bookingSettings.findUnique({ where: { id: 'default' } });
-        const adminPhone = process.env.ADMIN_WHATSAPP_NUMBER || settingsForAdmin?.adminWhatsappNumber;
-        if (sock && adminPhone) {
-          let adminJid = adminPhone;
-          if (adminJid.length === 10 && /^\d+$/.test(adminJid)) adminJid = `91${adminJid}`;
-          const tz = await getBusinessTimezone();
-          const msg = `🚨 *New Booking Alert!*\n\n*${name}* just booked an appointment.\n\n📅 ${formatDate(new Date(state.selectedSlot!.start), tz)}\n🕐 ${formatTime(new Date(state.selectedSlot!.start), tz)} - ${formatTime(new Date(state.selectedSlot!.end), tz)}\n📞 ${displayPhone}\n📋 ID: ${result.appointment.shortId || result.appointment.id.slice(-6).toUpperCase()}`;
-          await sock.sendMessage(`${adminJid}@s.whatsapp.net`, { text: msg });
-        }
-      }
-    } catch (err) {
-      log.warn({ err, chatId }, 'Failed to send admin booking notification — appointment still created');
-    }
+    const tz = await getBusinessTimezone();
+    await notifyAdmin(`🚨 *New Booking Alert!*\n\n*${name}* just booked an appointment.\n\n📅 ${formatDate(new Date(state.selectedSlot!.start), tz)}\n🕐 ${formatTime(new Date(state.selectedSlot!.start), tz)} - ${formatTime(new Date(state.selectedSlot!.end), tz)}\n📞 ${displayPhone}\n📋 ID: ${result.appointment.shortId || result.appointment.id.slice(-6).toUpperCase()}`);
 
     if (state.reservationKey) {
       await releaseReservation(redis, state.reservationKey);
@@ -901,22 +916,7 @@ async function handleCancelRequest(
       await cancelReminders(apt.id);
       
       // Notify admin of cancellation
-      try {
-        const { getWhatsAppClient } = await import('../../infra/service-registry.js');
-        const waClient = getWhatsAppClient();
-        if (waClient && waClient.isReady()) {
-          const sock = waClient.getSocket();
-          const adminPhone = process.env.ADMIN_WHATSAPP_NUMBER || settings?.adminWhatsappNumber;
-          if (sock && adminPhone) {
-            let adminJid = adminPhone;
-            if (adminJid.length === 10 && /^\d+$/.test(adminJid)) adminJid = `91${adminJid}`;
-            const msg = `🚨 *Cancellation Alert!*\n\nAn appointment was cancelled by the customer.\n\n📅 ${formatDate(apt.startTimeUtc, tz)}\n🕐 ${formatTime(apt.startTimeUtc, tz)}\n📞 ${displayPhone}\n📋 ID: ${apt.shortId || apt.id.slice(-6).toUpperCase()}`;
-            await sock.sendMessage(`${adminJid}@s.whatsapp.net`, { text: msg });
-          }
-        }
-      } catch (err) {
-        log.error({ err }, 'Failed to send admin cancellation notification');
-      }
+      await notifyAdmin(`🚨 *Cancellation Alert!*\n\nAn appointment was cancelled by the customer.\n\n📅 ${formatDate(apt.startTimeUtc, tz)}\n🕐 ${formatTime(apt.startTimeUtc, tz)}\n📞 ${displayPhone}\n📋 ID: ${apt.shortId || apt.id.slice(-6).toUpperCase()}`);
 
       return { type: 'text', text: `Your appointment on ${formatDate(apt.startTimeUtc, tz)} at ${formatTime(apt.startTimeUtc, tz)} has been cancelled. ✅` };
     }
@@ -935,22 +935,7 @@ async function handleCancelRequest(
     await cancelReminders(apt.id);
 
     // Notify admin of cancellation
-    try {
-      const { getWhatsAppClient } = await import('../../infra/service-registry.js');
-      const waClient = getWhatsAppClient();
-      if (waClient && waClient.isReady()) {
-        const sock = waClient.getSocket();
-        const adminPhone = process.env.ADMIN_WHATSAPP_NUMBER || settings?.adminWhatsappNumber;
-        if (sock && adminPhone) {
-          let adminJid = adminPhone;
-          if (adminJid.length === 10 && /^\d+$/.test(adminJid)) adminJid = `91${adminJid}`;
-          const msg = `🚨 *Cancellation Alert!*\n\nAn appointment was cancelled by the customer.\n\n📅 ${formatDate(apt.startTimeUtc, tz)}\n🕐 ${formatTime(apt.startTimeUtc, tz)}\n📞 ${displayPhone}\n📋 ID: ${apt.shortId || apt.id.slice(-6).toUpperCase()}`;
-          await sock.sendMessage(`${adminJid}@s.whatsapp.net`, { text: msg });
-        }
-      }
-    } catch (err) {
-      log.error({ err }, 'Failed to send admin cancellation notification');
-    }
+    await notifyAdmin(`🚨 *Cancellation Alert!*\n\nAn appointment was cancelled by the customer.\n\n📅 ${formatDate(apt.startTimeUtc, tz)}\n🕐 ${formatTime(apt.startTimeUtc, tz)}\n📞 ${displayPhone}\n📋 ID: ${apt.shortId || apt.id.slice(-6).toUpperCase()}`);
 
     return { type: 'text', text: `Your next appointment on ${formatDate(apt.startTimeUtc, tz)} at ${formatTime(apt.startTimeUtc, tz)} has been cancelled. ✅\n\nYou have ${appointments.length - 1} other appointment(s):\n${list.split('\n').slice(1).join('\n')}` };
   }
@@ -1327,23 +1312,7 @@ async function handleRescheduleTimeSelection(
     }
 
     // Notify admin of reschedule
-    try {
-      const { getWhatsAppClient } = await import('../../infra/service-registry.js');
-      const waClient = getWhatsAppClient();
-      if (waClient && waClient.isReady()) {
-        const sock = waClient.getSocket();
-        const settingsForAdmin = await prisma.bookingSettings.findUnique({ where: { id: 'default' } });
-        const adminPhone = process.env.ADMIN_WHATSAPP_NUMBER || settingsForAdmin?.adminWhatsappNumber;
-        if (sock && adminPhone) {
-          let adminJid = adminPhone;
-          if (adminJid.length === 10 && /^\d+$/.test(adminJid)) adminJid = `91${adminJid}`;
-          const msg = `🚨 *Reschedule Alert!*\n\n*${result.appointment.customerName}* rescheduled their appointment.\n\n📅 ${formatDate(selected.start, timezone)}\n🕐 ${formatTime(selected.start, timezone)} - ${formatTime(selected.end, timezone)}\n📋 ID: ${result.appointment.shortId || result.appointment.id.slice(-6).toUpperCase()}`;
-          await sock.sendMessage(`${adminJid}@s.whatsapp.net`, { text: msg });
-        }
-      }
-    } catch (err) {
-      log.warn({ err, appointmentId: state.appointmentId }, 'Failed to send admin reschedule notification');
-    }
+    await notifyAdmin(`🚨 *Reschedule Alert!*\n\n*${result.appointment.customerName}* rescheduled their appointment.\n\n📅 ${formatDate(selected.start, timezone)}\n🕐 ${formatTime(selected.start, timezone)} - ${formatTime(selected.end, timezone)}\n📋 ID: ${result.appointment.shortId || result.appointment.id.slice(-6).toUpperCase()}`);
 
     await clearState(redis, chatId);
 
@@ -1390,23 +1359,7 @@ async function handleRescheduleTimeSelection(
       }
 
       // Notify admin
-      try {
-        const { getWhatsAppClient } = await import('../../infra/service-registry.js');
-        const waClient = getWhatsAppClient();
-        if (waClient && waClient.isReady()) {
-          const sock = waClient.getSocket();
-          const settingsForAdmin = await prisma.bookingSettings.findUnique({ where: { id: 'default' } });
-          const adminPhone = process.env.ADMIN_WHATSAPP_NUMBER || settingsForAdmin?.adminWhatsappNumber;
-          if (sock && adminPhone) {
-            let adminJid = adminPhone;
-            if (adminJid.length === 10 && /^\d+$/.test(adminJid)) adminJid = `91${adminJid}`;
-            const msg = `🚨 *Reschedule Alert!*\n\n*${result.appointment.customerName}* rescheduled their appointment.\n\n📅 ${formatDate(match.start, timezone)}\n🕐 ${formatTime(match.start, timezone)} - ${formatTime(match.end, timezone)}\n📋 ID: ${result.appointment.shortId || result.appointment.id.slice(-6).toUpperCase()}`;
-            await sock.sendMessage(`${adminJid}@s.whatsapp.net`, { text: msg });
-          }
-        }
-      } catch (err) {
-        log.warn({ err, appointmentId: state.appointmentId }, 'Failed to send admin reschedule notification');
-      }
+      await notifyAdmin(`🚨 *Reschedule Alert!*\n\n*${result.appointment.customerName}* rescheduled their appointment.\n\n📅 ${formatDate(match.start, timezone)}\n🕐 ${formatTime(match.start, timezone)} - ${formatTime(match.end, timezone)}\n📋 ID: ${result.appointment.shortId || result.appointment.id.slice(-6).toUpperCase()}`);
 
       await clearState(redis, chatId);
 

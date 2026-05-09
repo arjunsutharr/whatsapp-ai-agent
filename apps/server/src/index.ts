@@ -2,6 +2,7 @@ import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
+import rateLimit from 'express-rate-limit';
 import Redis from 'ioredis';
 import { prisma, ChatStatus, SenderType } from '@repo/database';
 import { GeminiProvider, CircuitBreakerProvider, AIService, PromptComposer, ResponseSanitizer } from '@repo/ai';
@@ -43,6 +44,10 @@ async function main() {
   // ===== Initialize Infrastructure =====
 
   // Redis
+  if (!process.env.REDIS_URL && process.env.NODE_ENV === 'production') {
+    log.fatal('REDIS_URL not set in production — refusing to start');
+    process.exit(1);
+  }
   const redis = new Redis(process.env.REDIS_URL || 'redis://localhost:6379', {
     maxRetriesPerRequest: 3,
     retryStrategy: (times) => Math.min(times * 500, 5000),
@@ -198,8 +203,23 @@ async function main() {
   const app = express();
 
   app.use(helmet({ contentSecurityPolicy: false }));
-  app.use(cors({ origin: process.env.DASHBOARD_ORIGIN || '*' }));
+  const corsOrigin = process.env.DASHBOARD_ORIGIN;
+  if (!corsOrigin && process.env.NODE_ENV === 'production') {
+    log.fatal('DASHBOARD_ORIGIN env var not set in production — refusing to start');
+    process.exit(1);
+  }
+  app.use(cors({ origin: corsOrigin || 'http://localhost:5173', credentials: true }));
   app.use(express.json({ limit: '1mb' }));
+
+  // API rate limiting — 100 requests per minute per IP
+  const apiLimiter = rateLimit({
+    windowMs: 60_000,
+    max: 100,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { success: false, error: 'Too many requests, please try again later.' },
+  });
+  app.use('/api', apiLimiter);
 
   // Public routes
   app.use('/', healthRoutes);

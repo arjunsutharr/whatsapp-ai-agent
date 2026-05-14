@@ -8,6 +8,7 @@ import { prisma, ChatStatus, SenderType } from '@repo/database';
 import { GeminiProvider, CircuitBreakerProvider, AIService, PromptComposer, ResponseSanitizer } from '@repo/ai';
 import { createModuleLogger } from './infra/logger.js';
 import { initGracefulShutdown, onShutdown } from './infra/shutdown.js';
+import { installErrorEmailHandlers, sendErrorAlert } from './infra/email-alerter.js';
 import { ChatMutex } from './infra/mutex.js';
 import { WhatsAppClient } from './modules/whatsapp/client.js';
 import { MessageDeduplicator } from './modules/whatsapp/deduplicator.js';
@@ -39,6 +40,9 @@ const log = createModuleLogger('main');
 const PORT = parseInt(process.env.SERVER_PORT || '3001', 10);
 
 async function main() {
+  // Install error email handlers FIRST — before any other listeners
+  installErrorEmailHandlers();
+
   log.info('🚀 Starting WhatsApp AI Agent Server...');
 
   // ===== Initialize Infrastructure =====
@@ -208,7 +212,7 @@ async function main() {
     log.fatal('DASHBOARD_ORIGIN env var not set in production — refusing to start');
     process.exit(1);
   }
-  app.use(cors({ origin: corsOrigin || 'http://localhost:5173', credentials: true }));
+  app.use(cors({ origin: corsOrigin || 'http://localhost:3000', credentials: true }));
   app.use(express.json({ limit: '1mb' }));
 
   // API rate limiting — 100 requests per minute per IP
@@ -479,10 +483,19 @@ async function main() {
   log.info('🎉 WhatsApp AI Agent Server ready!');
 }
 
-main().catch((error) => {
+main().catch(async (error) => {
   log.fatal(
     { error: error instanceof Error ? { message: error.message, stack: error.stack } : String(error) },
     'Failed to start server',
   );
+
+  // Send critical alert email before exiting
+  await sendErrorAlert({
+    title: 'Server Failed to Start',
+    error: error instanceof Error ? error : new Error(String(error)),
+    severity: 'critical',
+    context: { event: 'startup_failure' },
+  }).catch(() => {});
+
   process.exit(1);
 });

@@ -1,4 +1,5 @@
 import { createModuleLogger } from './logger.js';
+import { sendErrorAlert } from './email-alerter.js';
 
 const log = createModuleLogger('shutdown');
 
@@ -39,12 +40,32 @@ export function initGracefulShutdown(): void {
 
   process.on('SIGINT', () => shutdown('SIGINT'));
   process.on('SIGTERM', () => shutdown('SIGTERM'));
-  process.on('uncaughtException', (error) => {
+  process.on('uncaughtException', async (error) => {
     log.fatal({ error }, 'Uncaught exception');
+
+    // Send crash alert email before shutting down
+    await sendErrorAlert({
+      title: 'Uncaught Exception — Process Crashing',
+      error,
+      severity: 'critical',
+      context: { event: 'uncaughtException', signal: 'uncaughtException' },
+    }).catch(() => {});
+
     shutdown('uncaughtException');
   });
   process.on('unhandledRejection', (reason) => {
     log.fatal({ reason }, 'Unhandled rejection');
+
+    // Send warning email for unhandled rejections (process continues)
+    const error = reason instanceof Error ? reason : new Error(String(reason));
+    sendErrorAlert({
+      title: 'Unhandled Promise Rejection',
+      error,
+      severity: 'error',
+      context: { event: 'unhandledRejection' },
+    }).catch(() => {});
+
     // Don't shutdown — just log, as these may be recoverable
   });
 }
+
